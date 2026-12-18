@@ -171,7 +171,13 @@ Steps:
 
 ## Credits
 
-- **Model:** [Mistral AI — `mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
-- **Basalt Engine & Model Pack:** [`jesdga95/basalt`](https://github.com/jesdga95/basalt) & [`jesdga/Mistral-5-Nano-Basalt`](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt)
-- **Comparison Engines Tested:** [`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all) & [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)
+- **Model:** [Mistral AI — `mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`@MistralAI`)
+- **Basalt Engine & Model Pack:** Jesús Gulfo ([`jesdga95/basalt`](https://github.com/jesdga95/basalt) & [`jesdga/Mistral-5-Nano-Basalt`](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt))
+- **Stacked Upstream Basalt PRs Included (`patches/01-...`):**
+  - [`@Noir-Lime`](https://github.com/Noir-Lime) (James Zhao) — PRs `#3078`, `#3099`, `#3143`
+  - [`@boernerpascal`](https://github.com/boernerpascal) (Pascal Börner) — PR `#3172`
+  - [`@rezin77`](https://github.com/rezin77) — PR `#3206`
+  - [`@giveen`](https://github.com/giveen) — PRs `#3207`, `#3208`
+  - [`@bold84`](https://github.com/bold84) (Benjamin Oldenburg) — PR `#3213`
+- **Comparison Engines Tested:** Valeriy Selitskiy ([`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all), `@WaveCut`) & [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`@ggerganov`)
 - **24 GB Patches & Benchmarks:** [batschu AI Lab](https://batschu.com) ([@ZWc2i569131](https://x.com/ZWc2i569131))
