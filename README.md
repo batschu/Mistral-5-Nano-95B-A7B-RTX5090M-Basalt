@@ -171,13 +171,13 @@ Steps:
 
 ## Credits
 
-- **Model:** [Mistral AI — `mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`@MistralAI`)
-- **Basalt Engine & Model Pack:** Jesús Gulfo ([`jesdga95/basalt`](https://github.com/jesdga95/basalt) & [`jesdga/Mistral-5-Nano-Basalt`](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt))
-- **Stacked Upstream Basalt PRs Included (`patches/01-...`):**
-  - [`@Noir-Lime`](https://github.com/Noir-Lime) (James Zhao) — PRs `#3078`, `#3099`, `#3143`
-  - [`@boernerpascal`](https://github.com/boernerpascal) (Pascal Börner) — PR `#3172`
-  - [`@rezin77`](https://github.com/rezin77) — PR `#3206`
-  - [`@giveen`](https://github.com/giveen) — PRs `#3207`, `#3208`
-  - [`@bold84`](https://github.com/bold84) (Benjamin Oldenburg) — PR `#3213`
-- **Comparison Engines Tested:** Valeriy Selitskiy ([`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all), `@WaveCut`) & [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`@ggerganov`)
+- **Model:** [Mistral AI — `NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) ([@MistralAI](https://x.com/MistralAI))
+- **Basalt Engine & Model Pack:** Jesús Gulfo ([@jesdga95](https://github.com/jesdga95) · [`jesdga95/basalt`](https://github.com/jesdga95/basalt) · [`jesdga/Mistral-5-Nano-Basalt`](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt))
+- **Upstream Basalt PRs Stacked in `patches/01-...`:**
+  - [@Noir-Lime](https://github.com/Noir-Lime) (James Zhao) — PRs [#3078](https://github.com/jesdga95/basalt/pull/3078), [#3099](https://github.com/jesdga95/basalt/pull/3099), [#3143](https://github.com/jesdga95/basalt/pull/3143)
+  - [@boernerpascal](https://github.com/boernerpascal) (Pascal Börner) — PR [#3172](https://github.com/jesdga95/basalt/pull/3172)
+  - [@rezin77](https://github.com/rezin77) — PR [#3206](https://github.com/jesdga95/basalt/pull/3206)
+  - [@giveen](https://github.com/giveen) — PRs [#3207](https://github.com/jesdga95/basalt/pull/3207), [#3208](https://github.com/jesdga95/basalt/pull/3208)
+  - [@bold84](https://github.com/bold84) (Benjamin Oldenburg) — PR [#3213](https://github.com/jesdga95/basalt/pull/3213)
+- **Comparison Engines Tested:** Valeriy Selitskiy ([@WaveCut](https://x.com/WaveCut) · [`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all)) & Georgi Gerganov ([@ggerganov](https://x.com/ggerganov) · [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp))
 - **24 GB Patches & Benchmarks:** [batschu AI Lab](https://batschu.com) ([@ZWc2i569131](https://x.com/ZWc2i569131))
