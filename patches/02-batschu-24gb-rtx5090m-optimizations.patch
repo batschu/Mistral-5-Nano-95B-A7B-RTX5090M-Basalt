@@ -1,0 +1,412 @@
+diff --git a/src/models/mistral5/experts.cpp b/src/models/mistral5/experts.cpp
+index 2e5785e..881acaa 100644
+--- a/src/models/mistral5/experts.cpp
++++ b/src/models/mistral5/experts.cpp
+@@ -3,7 +3,10 @@
+ 
+ #include "basalt/kernels/cpu/native_expert.hpp"
+ #include "basalt/kernels/cpu/pool.hpp"
++#include "basalt/core/expert_cache.hpp"
+ #include "basalt/log.hpp"
++#include <cstdlib>
++#include <numeric>
+ #include "basalt/platform/compiler.hpp"
+ #include "basalt/platform/cpu.hpp"
+ #include "basalt/platform/memory.hpp"
+@@ -42,6 +45,13 @@ struct TierExperts::Impl {
+     int32_t* d_log = nullptr;
+     int32_t* h_log = nullptr;
+     int log_rows = 0;
++    std::vector<uint32_t> seen_at;
++    uint32_t seen_pass = 0;
++    bool track_stats = false;
++    std::string profile_save_path;
++    std::vector<uint64_t> expert_hits;
++    std::vector<uint64_t> layer_gpu_hits;
++    std::vector<uint64_t> layer_cpu_misses;
+     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
+     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
+     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
+@@ -71,6 +81,42 @@ struct TierExperts::Impl {
+     std::string error;
+ 
+     ~Impl() {
++        if (track_stats && !layer_gpu_hits.empty()) {
++            uint64_t tot_h = 0, tot_m = 0;
++            std::string line;
++            for (int l = 0; l < learn_layers; ++l) {
++                tot_h += layer_gpu_hits[(size_t) l];
++                tot_m += layer_cpu_misses[(size_t) l];
++                const uint64_t s = layer_gpu_hits[(size_t) l] + layer_cpu_misses[(size_t) l];
++                char buf[48];
++                std::snprintf(buf, sizeof buf, "L%02d=%.1f%% ", l, s ? 100.0 * (double) layer_gpu_hits[(size_t) l] / (double) s : 100.0);
++                line += buf;
++            }
++            const uint64_t tot = tot_h + tot_m;
++            basalt::log::info("basalt mistral5", "PER_LAYER_HIT overall=%.2f%% (%llu/%llu) | %s",
++                              tot ? 100.0 * (double) tot_h / (double) tot : 100.0,
++                              (unsigned long long) tot_h, (unsigned long long) tot, line.c_str());
++        }
++        if (!profile_save_path.empty() && !expert_hits.empty()) {
++            std::vector<std::pair<int32_t, int32_t>> ranked;
++            ranked.reserve((size_t) n_layers * n_expert);
++            std::vector<int32_t> idx((size_t) n_expert);
++            for (int l = 0; l < n_layers; ++l) {
++                std::iota(idx.begin(), idx.end(), 0);
++                const size_t base = (size_t) l * n_expert;
++                std::stable_sort(idx.begin(), idx.end(), [&](int32_t a, int32_t b) {
++                    if (expert_hits[base + a] != expert_hits[base + b]) return expert_hits[base + a] > expert_hits[base + b];
++                    return on_card[base + a] > on_card[base + b];
++                });
++                for (int32_t e : idx) ranked.emplace_back(l, e);
++            }
++            std::string perr;
++            if (core::write_expert_profile(profile_save_path, n_layers, n_expert, ranked, perr))
++                basalt::log::info("basalt mistral5", "saved calibrated expert profile to %s (%d layers x %d experts)",
++                                  profile_save_path.c_str(), n_layers, n_expert);
++            else
++                basalt::log::warn("basalt mistral5", "failed to save expert profile: %s", perr.c_str());
++        }
+         if (server.joinable()) {
+             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
+             stop.store(true, std::memory_order_seq_cst);
+@@ -236,14 +282,30 @@ struct TierExperts::Impl {
+         if (log_rows <= 0) return true;
+         const int n = log_rows * k;
+         tier->begin_token(log_rows);
++        if (seen_at.size() < (size_t) n_expert) seen_at.assign((size_t) n_expert, 0u);
+         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
+             const int32_t* ids = h_log + (size_t) l * pairs;
++            const size_t base = (size_t) l * n_expert;
+             int nu = 0;
++            if (++seen_pass == 0) {
++                std::fill(seen_at.begin(), seen_at.end(), 0u);
++                seen_pass = 1;
++            }
+             for (int i = 0; i < n; ++i) {
+                 const int32_t e = ids[i];
+                 if (e < 0) continue;
++                if (track_stats && e < n_expert) {
++                    ++expert_hits[base + e];
++                    if (on_card[base + e]) ++layer_gpu_hits[(size_t) l];
++                    else ++layer_cpu_misses[(size_t) l];
++                }
+                 bool seen = false;
+-                for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
++                if (e < n_expert) {
++                    seen = seen_at[(size_t) e] == seen_pass;
++                    seen_at[(size_t) e] = seen_pass;
++                } else {
++                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
++                }
+                 if (!seen) uniq[nu++] = e;
+             }
+             if (nu == 0) continue;
+@@ -325,6 +387,16 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
+     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
+     p.off = true;
+     p.learn_layers = g.n_moe;
++    if (const char* ps = std::getenv("BASALT_M5_PROFILE_SAVE"); ps && *ps) {
++        p.profile_save_path = ps;
++        p.track_stats = true;
++    }
++    if (const char* ls = std::getenv("BASALT_M5_LAYER_STATS"); ls && *ls && std::atoi(ls) != 0) p.track_stats = true;
++    if (p.track_stats) {
++        p.expert_hits.assign(tab_n, 0);
++        p.layer_gpu_hits.assign((size_t) p.n_layers, 0);
++        p.layer_cpu_misses.assign((size_t) p.n_layers, 0);
++    }
+     if (p.off) {
+         p.server = std::thread([&p] { p.serve(); });
+         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index 2dbf1da..7a555a9 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -27,6 +27,8 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
++#include <sstream>
+ #include <iterator>
+ 
+ namespace basalt::models::mistral5 {
+@@ -55,6 +57,20 @@ constexpr int kTypeF32 = 0;
+ constexpr int kTypeBF16 = 30;
+ constexpr int kTypeMxfp8 = 46;
+ 
++
++int env_int_or(const char* name, int fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::atoi(v);
++    return fallback;
++}
++int64_t env_i64_or(const char* name, int64_t fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::atoll(v);
++    return fallback;
++}
++float env_float_or(const char* name, float fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::strtof(v, nullptr);
++    return fallback;
++}
++
+ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+ 
+ }  // namespace
+@@ -418,10 +434,29 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+                                                             " MiB, " + std::to_string(free_b >> 20) +
+                                                             " MiB available; lower --max-context or --kv-pool, or use --kv int8")};
+     ctx_ = want;
+-    if (!open_tier(req, need, free_b, reads, err)) return fail(err);
++    uint64_t tier_need = need;
++    const int64_t kv_cap = env_i64_or("BASALT_M5_STARTUP_KV_CAP", 0);
++    if (kv_cap > 0 && kv_cap < pool_tokens) {
++        const uint64_t start_cells = cell_bytes(g, kv_, mtp_) * (uint64_t) kv_cap + (uint64_t) slots_ * (4ull << 20);
++        tier_need = start_cells + slot_bytes(g, mtp_) + batch_bytes(g, batch_rows_, want) + kModuleRoom;
++        basalt::log::info("basalt mistral5", "elastic startup KV cap: reserving %lld/%lld tokens (%.0f vs %.0f MiB) upfront for experts; full %lld ctx via VMM lend",
++                          (long long) kv_cap, (long long) pool_tokens, (double) start_cells / 1048576.0, (double) cells / 1048576.0, (long long) want);
++    }
++    if (!open_tier(req, tier_need, free_b, reads, err)) return fail(err);
+     uint64_t on_card = 0;
+     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
+     const int layers = (int) pack_.experts.size();
++    if (mtp_ && layers > g.n_moe) {
++        int mtp_res = 0;
++        for (int e = 0; e < g.n_expert; ++e) mtp_res += (tier_->locate(g.n_moe, e).dev != nullptr) ? 1 : 0;
++        int l0_res = 0, l15_res = 0;
++        for (int e = 0; e < g.n_expert; ++e) {
++            l0_res += (tier_->locate(0, e).dev != nullptr) ? 1 : 0;
++            l15_res += (tier_->locate(15, e).dev != nullptr) ? 1 : 0;
++        }
++        basalt::log::info("basalt mistral5", "initial GPU residency: L0=%d/%d L15=%d/%d MTP(L%d)=%d/%d",
++                          l0_res, g.n_expert, l15_res, g.n_expert, g.n_moe, mtp_res, g.n_expert);
++    }
+     basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
+                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
+                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
+@@ -474,12 +509,25 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
+     s.pool_affinity = req.pool_affinity;
+     s.pool_affinity_given = req.pool_affinity_given;
+     s.expert_profile = req.expert_profile;
+-    s.admit_uses = kAdmitUses;
+-    s.claims_per_row = kClaimsPerRow;
+-    s.victim_half_life = kVictimHalfLife;
+-    s.admit_margin = kAdmitMargin;
+-    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
++    s.admit_uses = env_int_or("BASALT_M5_ADMIT_USES", kAdmitUses);
++    s.claims_per_row = env_int_or("BASALT_M5_CLAIMS_PER_ROW", kClaimsPerRow);
++    s.victim_half_life = env_int_or("BASALT_M5_HALF_LIFE", kVictimHalfLife);
++    s.admit_margin = env_int_or("BASALT_M5_ADMIT_MARGIN", kAdmitMargin);
++    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1) {
+         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
++        if (const char* lw_env = std::getenv("BASALT_M5_LAYER_WEIGHTS"); lw_env && *lw_env) {
++            std::vector<float> custom;
++            std::stringstream ss(lw_env);
++            std::string tok;
++            while (std::getline(ss, tok, ',')) custom.push_back(std::strtof(tok.c_str(), nullptr));
++            if ((int) custom.size() >= layers) s.layer_weights.assign(custom.begin(), custom.begin() + layers);
++        }
++        const float mtp_w = env_float_or("BASALT_M5_MTP_WEIGHT", 0.f);
++        if (mtp_w > 0.f && layers == (int) std::size(kLayerSlotWeights)) s.layer_weights[layers - 1] = mtp_w;
++        basalt::log::info("basalt mistral5", "tier tuning: admit_uses=%d half_life=%d margin=%d claims=%d mtp_weight=%.2f",
++                          s.admit_uses, s.victim_half_life, s.admit_margin, s.claims_per_row,
++                          s.layer_weights.empty() ? 0.f : s.layer_weights.back());
++    }
+     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
+         s.profile_layers = g.n_moe + 1;
+         s.profile_layer_lo = 0;
+diff --git a/src/models/mistral5/prompt.cpp b/src/models/mistral5/prompt.cpp
+index 18e1e0f..bd051d6 100644
+--- a/src/models/mistral5/prompt.cpp
++++ b/src/models/mistral5/prompt.cpp
+@@ -16,6 +16,7 @@
+ #include <cublas_v2.h>
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ namespace basalt::models::mistral5 {
+ namespace bk = basalt::kernels;
+@@ -176,8 +177,21 @@ void PromptPath::use(int s) {
+ }
+ 
+ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+-    // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
+-    if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
++    static const int env_chunk = [] {
++        const char* v = std::getenv("BASALT_M5_PROMPT_CHUNK");
++        if (!v) return 0;
++        int c = std::atoi(v);
++        if (c < kMinChunk) return 0;
++        c = std::min(c, kMaxChunk);
++        return (c / kMinChunk) * kMinChunk;
++    }();
++    static const int env_pass = [] {
++        const char* v = std::getenv("BASALT_M5_PROMPT_PASS");
++        return v ? std::min((int) kMaxPass, std::max(0, std::atoi(v))) : 0;
++    }();
++    // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk (or BASALT_M5_PROMPT_CHUNK)
++    const int max_chunk = env_chunk > 0 ? env_chunk : kMaxChunk;
++    if (!began_) fit_ = max_chunk;   // a fresh read tries the widest buffers again
+     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+     if (began_ && rows_ >= want) return true;
+     if (began_ && !end(st, err)) return false;
+@@ -208,8 +222,23 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
+         return most;
+     };
+     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
+-    uint64_t own = work_bytes(rows_) + kMargin;
++    int target_pass = 1;
++    const auto compute_own = [&] {
++        if (env_pass > 1 && rows > rows_) {
++            const int chunks = (rows + rows_ - 1) / rows_;
++            target_pass = std::min({(int) kMaxPass, env_pass, chunks});
++        } else {
++            target_pass = 1;
++        }
++        const uint64_t pass_b = target_pass > 1 ? (uint64_t) (target_pass - 1) * (uint64_t) rows_ * pass_row_bytes(g) : 0;
++        return work_bytes(rows_) + kMargin + pass_b;
++    };
+     int most = most_off();
++    uint64_t own = compute_own();
++    if (most == 0 && target_pass > 1) {
++        target_pass = 1;
++        own = work_bytes(rows_) + kMargin;
++    }
+     for (int round = 0;; ++round) {
+         const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
+         size_t free_b = 0, total_b = 0;
+@@ -223,11 +252,18 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
+         // some up: each round asks for what the experts off the card need by then
+         const uint64_t short_b = need - avail;
+         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need);
++        if (!lent && target_pass > 1) {
++            target_pass = std::max(1, target_pass / 2);
++            const uint64_t pass_b = target_pass > 1 ? (uint64_t) (target_pass - 1) * (uint64_t) rows_ * pass_row_bytes(g) : 0;
++            own = work_bytes(rows_) + kMargin + pass_b;
++            round = -1;
++            continue;
++        }
+         if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
+             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
+             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
+                               (unsigned long long) (short_b >> 20));
+-            own = work_bytes(rows_) + kMargin;
++            own = compute_own();
+             round = -1;
+             continue;
+         }
+@@ -240,9 +276,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
+         most = most_off();
+     }
+     // Keep the single-chunk row boundaries. Changing the width can change the products' rounding.
+-    // Use only the remaining room for extra streams, without another lend or a smaller chunk.
+-    int pass = 1;
+-    if (most > 0 && rows_ < want) {
++    int pass = target_pass;
++    if (most > 0 && pass == 1 && rows_ < (env_pass > 0 ? rows : want)) {
+         size_t free_b = 0, total_b = 0;
+         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+             err = "cannot query free memory for prompt passes";
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index 495b91f..252c999 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -144,6 +144,10 @@ public:
+     model::Result kv_back(int64_t positions) override;
+     void kv_trim(int64_t positions) override;
+     std::string kv_pool_line() const override;
++    std::vector<CardKv> kv_by_card() const override;
++    std::vector<CardKv> kv_unmapped_by_card() const override;
++    uint64_t kv_room_wanted(int64_t positions) override;
++    void kv_room_take() override;
+     size_t running_bytes() const override;
+     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
+     model::Result running_restored(int64_t pos, const uint8_t* head) override;
+diff --git a/src/models/mistral5/session_prompt.cpp b/src/models/mistral5/session_prompt.cpp
+index 4e808f5..3586c24 100644
+--- a/src/models/mistral5/session_prompt.cpp
++++ b/src/models/mistral5/session_prompt.cpp
+@@ -7,6 +7,7 @@
+ #include "models/mistral5/prompt.hpp"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace basalt::models::mistral5 {
+@@ -112,7 +113,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+     for (int t0 = 0; t0 < r.n_tokens;) {
+         if (r.stop && r.stop()) break;
+         const int64_t at = r.pos + t0;
+-        int n = std::min(PromptPath::kMaxChunk, r.n_tokens - t0);
++        static const int m5_pass_cap = [] {
++            const char* v = std::getenv("BASALT_M5_PROMPT_PASS");
++            return v ? std::atoi(v) : 0;
++        }();
++        int n = m5_pass_cap > 1 ? (r.n_tokens - t0) : std::min(PromptPath::kMaxChunk, r.n_tokens - t0);
+         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
+         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+diff --git a/src/models/mistral5/session_state.cpp b/src/models/mistral5/session_state.cpp
+index 6528a05..db869de 100644
+--- a/src/models/mistral5/session_state.cpp
++++ b/src/models/mistral5/session_state.cpp
+@@ -104,10 +104,17 @@ model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
+ void Session::kv_trim(int64_t positions) {
+     positions = std::max<int64_t>(positions, 0);
+     if (positions >= backed_) return;
++    const int64_t prev = backed_;
+     cudaStreamSynchronize(stream_);
+     pk_.trim(positions, m_.kv_pool());
+     backed_ = positions;
+-    if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
++    if (positions == 0) {
++        stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
++        if (prev > 32768 && m_.tier()) {
++            std::string err;
++            if (!take_back(err)) basalt::log::warn("basalt mistral5", "kv_trim reclaim: %s", err.c_str());
++        }
++    }
+ }
+ 
+ std::string Session::kv_pool_line() const {
+@@ -118,6 +125,38 @@ std::string Session::kv_pool_line() const {
+     return line;
+ }
+ 
++std::vector<Session::CardKv> Session::kv_by_card() const {
++    int dev = 0;
++    cudaGetDevice(&dev);
++    return {{dev, pk_.backing()}};
++}
++
++std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
++    std::vector<CardKv> out;
++    if (const uint64_t held = m_.kv_pool().reservoir.free_bytes(); held > 0) {
++        int dev = 0;
++        cudaGetDevice(&dev);
++        out.push_back({dev, held});
++    }
++    return out;
++}
++
++uint64_t Session::kv_room_wanted(int64_t) {
++    core::ExpertTier* const t = m_.tier();
++    if (!t) return 0;
++    size_t free_b = 0, total_b = 0;
++    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
++    return t->closed_wanted(free_b);
++}
++
++void Session::kv_room_take() {
++    core::ExpertTier* const t = m_.tier();
++    if (!t || t->closed_wanted(0) == 0) return;
++    std::string err;
++    if (!take_back(err)) basalt::log::warn("basalt mistral5", "kv_room_take: %s", err.c_str());
++    t->grow();
++}
++
+ // The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.
+ // It is the state at the conversation's settled position: a save first moves the kept state on by the last window's
+ // kept rows.

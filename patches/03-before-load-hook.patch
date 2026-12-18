@@ -1,0 +1,22 @@
+diff --git a/data/flags.toml b/data/flags.toml
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -641,6 +641,9 @@
+ min-free-vram-mib.flag = {type = "int", scope = "entry"}
+ min-free-vram-mib.help = "load an unloaded model only when this much VRAM is free, else answer 503"
+ min-free-vram-mib.doc = {type = "integer", default = "off", text = "Load an unloaded model only when this much VRAM is free; else 503."}
++before-load.flag = {value = "CMD", scope = "entry"}
++before-load.help = "shell command run before loading an unloaded model (e.g. drain asset worker)"
++before-load.doc = {type = "string", default = "off", text = "Shell command run before loading an unloaded model."}
+ reasoning-effort.flag = {type = "lower", choices = ["none", "low", "medium", "high", "xhigh", "max"], scope = "entry"}
+diff --git a/serve/server.py b/serve/server.py
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -525,6 +525,7 @@
+     svc.idle_unload_s = a.idle_unload or 0
+     svc.idle_sleep_s = a.idle_sleep or 0
+     svc.min_free_vram_mib = a.min_free_vram_mib or 0
++    svc.before_load = a.before_load or None
+     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
+     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
+     svc.answer_room = a.answer_room

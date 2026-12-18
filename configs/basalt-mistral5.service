@@ -1,0 +1,39 @@
+[Unit]
+Description=Basalt v0.9.0+ Custom (24 GB Tuned): Mistral 5 Nano 95B-A7B MXFP4 + Elastic 1M INT8 KV + MTP-512 + Dynamic Vision (:8080)
+After=network-online.target nvidia-persistenced.service nvidia-powerd.service olares-perfmode.service olares-cpu-perf.service
+Wants=network-online.target
+
+[Service]
+User=olares
+Group=olares
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+Environment="BASALT_M5_MTP_WEIGHT=3.15"
+Environment="BASALT_M5_STARTUP_KV_CAP=32768"
+Environment="BASALT_M5_ADMIT_USES=1"
+Environment="BASALT_M5_HALF_LIFE=128"
+Environment="BASALT_M5_ADMIT_MARGIN=1"
+Environment="BASALT_M5_PROMPT_PASS=4"
+ExecStartPre=+/bin/sh -c "sync; echo 3 > /proc/sys/vm/drop_caches"
+ExecStart=/opt/basalt-mistral5/bin/basalt serve /srv/models/basalt/Mistral-5-Nano-Preview-MXFP4.basalt \
+  --python /opt/basalt-mistral5/.venv/bin/python \
+  --alias mistral-5-nano \
+  --host 0.0.0.0 --port 8080 \
+  --api-key-file /etc/llama/api-key \
+  --allowed-host "*" \
+  --vision dynamic \
+  --max-context 1048576 \
+  --kv int8 \
+  --max-running 8 \
+  --vram-reserve-mib 384 \
+  --pool-workers 21 \
+  --conversation-cache-mib 16384 \
+  --answer-room 0 \
+  --reasoning-effort high \
+  --idle-unload 600 \
+  --min-free-vram-mib 20000
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

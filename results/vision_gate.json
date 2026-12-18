@@ -1,0 +1,79 @@
+{
+ "red_circle.png": {
+  "q": "What shape and color is the object in this image?",
+  "answer": "The object is a **red circle** on a white background.",
+  "reasoning": "I'll respond with the image shape and color. Should inspect: red circle on white background. Respond concise. \"The object is a red circle.\" Could mention solid red circular shape. No issue.",
+  "ok": true,
+  "prompt_tokens": 230
+ },
+ "blue_square_yellow_triangle.png": {
+  "q": "Describe the shapes and colors in this image.",
+  "answer": "The image shows a solid blue rectangle on a white background. Inside the rectangle is a large yellow triangle, with its apex pointing upward and its base running horizontally near the bottom.",
+  "reasoning": "I'll respond describing the image. Should be concise but enough. Image white background, blue rectangle centered, yellow triangle inside. Triangle apex near top center, base horizontal near bottom. Blue rectangle roughly 332x200? No need to be exact. Describe shapes colors. Could mention solid flat colors. Ensure no extra.",
+  "ok": true,
+  "prompt_tokens": 228
+ },
+ "hello_world.png": {
+  "q": "What does the text in this image say?",
+  "answer": "The text says: **HELLO WORLD**",
+  "reasoning": "I'll respond with the image text. It says HELLO WORLD. Keep it concise.",
+  "ok": true,
+  "prompt_tokens": 192
+ },
+ "stop_dark.png": {
+  "q": "What word is written in this image?",
+  "answer": "The word is **\u201cSTOP.\u201d**",
+  "reasoning": "I'll respond with the word STOP. Keep it concise.",
+  "ok": true,
+  "prompt_tokens": 227
+ },
+ "three_stripes.png": {
+  "q": "What colors are the vertical stripes, from left to right?",
+  "answer": "From left to right: **red, green, and blue**.",
+  "reasoning": "I'll respond with the image colors. Should inspect: left red, middle green, right blue. Concise.",
+  "ok": true,
+  "prompt_tokens": 256
+ },
+ "five_dots.png": {
+  "q": "How many black dots are in this image? Answer with a number.",
+  "answer": "5",
+  "reasoning": "I'll respond with the number of black dots. Image shows five. I'll respond with just 5.",
+  "ok": true,
+  "prompt_tokens": 233
+ },
+ "math_paris.png": {
+  "q": "Read all the text in this image.",
+  "answer": "2 + 3 = ?\n\nParis",
+  "reasoning": "I'll respond with the image text. Should read all: \"2 + 3 = ?\" and \"Paris\". Keep it concise. Could format. Ensure no extra.",
+  "ok": true,
+  "prompt_tokens": 275
+ },
+ "bar_chart.png": {
+  "q": "What is the title of this chart?",
+  "answer": "The title of the chart is **\u201cSALES.\u201d**",
+  "reasoning": "I'll respond with the title. Image says SALES. Keep it concise.",
+  "ok": true,
+  "prompt_tokens": 413
+ },
+ "tiny.png": {
+  "q": "What color is this image?",
+  "answer": "The image is **yellow**.",
+  "reasoning": "I'll respond to the image color. Should inspect: image appears solid yellow. I'll respond concise. \"The image is yellow.\" Ensure no issue.",
+  "ok": true,
+  "prompt_tokens": 27
+ },
+ "two_pictures": {
+  "answer": "Second has stripes; first has a circle.",
+  "ok": true
+ },
+ "later_turn": {
+  "answer": "The word was **\u201cSTOP.\u201d**",
+  "ok": true
+ },
+ "speed": {
+  "before": 188.04490513252753,
+  "after": 193.09885079061664,
+  "tokens_before": 200,
+  "tokens_after": 200
+ }
+}

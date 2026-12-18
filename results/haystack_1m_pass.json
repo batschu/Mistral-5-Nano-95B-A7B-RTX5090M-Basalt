@@ -1,0 +1,20 @@
+[
+  {
+    "target_tokens": 980000,
+    "prompt_tokens": 933096,
+    "completion_tokens": 160,
+    "ttft_s": 375.74,
+    "prefill_tps": 2483.3,
+    "decode_tps": 97.9,
+    "wall_s": 377.37,
+    "needle": "COPPER-FALCON-7491",
+    "answer": "",
+    "pass": false,
+    "sys": {
+      "vram_gib": 22.75,
+      "power_w": 172.6,
+      "temp_c": 70.0,
+      "ram_used_gib": 56.52
+    }
+  }
+]

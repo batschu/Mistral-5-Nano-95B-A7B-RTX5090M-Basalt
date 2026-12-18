@@ -1,0 +1,13 @@
+[Unit]
+Description=Olares One EC performance mode (GPU up to 175 W)
+After=nvidia-powerd.service
+Wants=nvidia-powerd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/outb 0x302 0x60
+ExecStart=/usr/bin/outb 0x303 3
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
