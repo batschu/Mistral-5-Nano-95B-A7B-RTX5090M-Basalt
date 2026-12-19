@@ -1,0 +1,74 @@
+[
+  {
+    "target_tokens": 64000,
+    "prompt_tokens": 60939,
+    "completion_tokens": 85,
+    "ttft_s": 9.71,
+    "prefill_tps": 6277.9,
+    "decode_tps": 144.2,
+    "wall_s": 10.29,
+    "needle": "COPPER-FALCON-7491",
+    "answer": "COPPER-FALCON-7491",
+    "pass": true,
+    "sys": {
+      "vram_gib": 22.82,
+      "power_w": 138.6,
+      "temp_c": 66.0,
+      "ram_used_gib": 56.22
+    }
+  },
+  {
+    "target_tokens": 256000,
+    "prompt_tokens": 243744,
+    "completion_tokens": 105,
+    "ttft_s": 46.65,
+    "prefill_tps": 5225.4,
+    "decode_tps": 170.9,
+    "wall_s": 47.25,
+    "needle": "OBSIDIAN-COMET-3824",
+    "answer": "OBSIDIAN-COMET-3824",
+    "pass": true,
+    "sys": {
+      "vram_gib": 22.91,
+      "power_w": 121.7,
+      "temp_c": 69.0,
+      "ram_used_gib": 57.39
+    }
+  },
+  {
+    "target_tokens": 512000,
+    "prompt_tokens": 487310,
+    "completion_tokens": 160,
+    "ttft_s": 120.87,
+    "prefill_tps": 4031.8,
+    "decode_tps": 136.7,
+    "wall_s": 122.03,
+    "needle": "GRANITE-VECTOR-9156",
+    "answer": "",
+    "pass": false,
+    "sys": {
+      "vram_gib": 22.71,
+      "power_w": 118.2,
+      "temp_c": 67.0,
+      "ram_used_gib": 60.2
+    }
+  },
+  {
+    "target_tokens": 980000,
+    "prompt_tokens": 932981,
+    "completion_tokens": 146,
+    "ttft_s": 352.63,
+    "prefill_tps": 2645.8,
+    "decode_tps": 119.4,
+    "wall_s": 353.85,
+    "needle": "QUARTZ-HARBOR-6042",
+    "answer": "QUARTZ-HARBOR-6042",
+    "pass": true,
+    "sys": {
+      "vram_gib": 22.76,
+      "power_w": 153.0,
+      "temp_c": 66.0,
+      "ram_used_gib": 65.79
+    }
+  }
+]

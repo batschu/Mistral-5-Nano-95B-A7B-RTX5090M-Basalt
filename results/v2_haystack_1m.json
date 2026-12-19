@@ -1,0 +1,18 @@
+{
+  "target_tokens": 980000,
+  "prompt_tokens": 932981,
+  "completion_tokens": 1024,
+  "ttft_s": 328.55,
+  "prefill_tps": 2839.7,
+  "decode_tps": 118.7,
+  "wall_s": 337.17,
+  "needle": "QUARTZ-HARBOR-6042",
+  "answer": "",
+  "pass": false,
+  "sys": {
+    "vram_gib": 22.76,
+    "power_w": 147.3,
+    "temp_c": 68.0,
+    "ram_used_gib": 57.04
+  }
+}

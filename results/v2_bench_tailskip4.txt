@@ -1,0 +1,9 @@
+basalt-bench  build 0b31390e5c  power limit 175 W  LOSSY
+
+| test      | t/s | accept % | draft len |
+| --------- | --: | -------: | --------: |
+| tg conv   | 171 |     49.1 |      2.19 |
+| tg struct | 260 |     84.8 |      2.93 |
+| tg prose  | 161 |     47.8 |      1.83 |
+
+LOSSY: lossy flags were on, so these numbers don't compare with a run without them

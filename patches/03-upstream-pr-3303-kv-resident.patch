@@ -1,0 +1,1439 @@
+diff --git a/data/flags.toml b/data/flags.toml
+index 76b4919d0..ba9471ecf 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -70,9 +70,9 @@ kv.help = [
+   {usage = "--kv fp8", text = "compressed-attention caches (their default): FP8 window rows and FP4\ncompressed rows and index keys, rounded as the model's reference; fp16 keeps\nthem unrounded. Each model takes its own --kv values (docs/models)"},
+ ]
+ kv.doc = {type = "Flash-Next and Qwen4-35B-A3B: `fp16`, `int8`, `nvfp4`, `k8v4`, `k8v5` (experimental); DeepSeek: `fp8`, `fp16`; Qwen3.8-27B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Qwen3.6-35B-A3B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Hy4-flash: `fp16`, `fp8`, `f32`; Inkling 2 Mini: `fp16`, `fp8`, `int8`, `nvfp4`; ERNIE-5.5-Flash: `fp8`, `fp16`; Gemma 4: `fp16`, `fp8`; Mistral 5 Nano: `fp8`, `int8`", default = "Flash-Next `fp16`, Qwen4-35B-A3B `fp16`, DeepSeek `fp8`, Qwen3.8-27B `fp16`, Qwen3.6-35B-A3B `fp16`, Hy4-flash `fp16`, Inkling 2 Mini `fp16`, ERNIE-5.5-Flash `fp8`, Gemma 4 `fp16`, Mistral 5 Nano `fp8`", text = "KV storage. Qwen3.8-27B: `int8` takes about half of `fp16`'s memory per position, `nvfp4` about a quarter, on one card and not with `kv-resident` ([guide](../models/qwen38-27b.md#memory)). Flash-Next and Qwen4-35B-A3B: `int8` halves VRAM (recommended for Qwen4-35B-A3B; `fp16`, `int8` and `nvfp4` are the measured values, [guide](../models/qwen4-35b-a3b.md#memory-and-cards)); `nvfp4` is 4-bit after rotation (E2M1 codes with an E4M3 scale per 16 values), about half of `int8`'s memory, and shares windows resident or streamed; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056); `k8v5` rotates both sides and packs K as Q8_0 and V as Q5_1 (Flash-Next 928 bytes per cell, 45.3% of fp16; Qwen3.8-27B 29 KiB per position against `int8`'s 33; Qwen3.6-35B-A3B 9.1 KiB against 10.3); `k8v4` does not run with `kv-resident`, and `k8v5` keeps every cell on one card. DeepSeek: `fp8` rounds as the model's reference (FP8 window rows, FP4 compressed rows and index keys, 920 bytes per position); `fp16` keeps the unrounded values (3,200 bytes per position). Hy4-flash: `fp8` stores the sparse layers' latent rows as FP8, `f32` keeps them in fp32 (twice `fp16`'s memory). Inkling 2 Mini: `fp8` halves the full-attention caches (E4M3, unit scale), `int8` stores signed 8-bit codes with an fp16 scale per 64 channels (18 KiB per position), and `nvfp4` stores E2M1 codes with an E4M3 scale per 16 channels on the 8 full-attention visits (10 KiB per position; fixed sliding-window rings stay FP8; [guide](../models/inkling2.md#memory)). ERNIE-5.5-Flash: `fp8` stores compressed HCA rows (128:1), FP8 MLA-DSA latent rows and MXFP4 indexer keys (~4.5 KB per position vs. ~8.7 KB in `fp16`; [guide](../models/ernie55.md#memory)). Gemma 4: `fp8` stores the attention caches as unit-scale E4M3 ([guide](../models/gemma4.md)). Mistral 5 Nano: `fp8` stores the sparse attention's rows as the release does (E4M3 with a power-of-two scale per 128 channels, 528 bytes per position and layer), `int8` the same rows as signed 8-bit codes with a scale per 128 channels. A model refuses another model's values, naming the accepted ones; `/v1/models` lists them per model as `kv` ([models](models.md#requests-and-turns))."}
+-kv-resident.flag = {value = "N", type = "i64", default = 0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
+-kv-resident.help = "KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\nwhole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\nall of it in VRAM. A context of N cells or fewer is not streamed.\nThe dense stack: each attention layer keeps its first N cells in VRAM and\nthe rest in pinned RAM, read over the bus by every decoded token (no minimum)"
+-kv-resident.doc = {type = "cells (Flash-Next and Qwen4-35B-A3B: min 20,480) or `0`", default = "0", text = "Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v5` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged."}
++kv-resident.flag = {value = "N", type = "i64", default = 0, models = ["qwen4exp", "qwen35", "qwen35moe", "mistral5"]}
++kv-resident.help = "KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\nwhole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\nall of it in VRAM. A context of N cells or fewer is not streamed.\nThe dense stack: each attention layer keeps its first N cells in VRAM and\nthe rest in pinned RAM, read over the bus by every decoded token (no minimum).\nSparse MQA: first N K/V rows and all index keys in VRAM. Decode reads\nonly selected rows beyond N from pinned RAM (no minimum)."
++kv-resident.doc = {type = "cells (Flash-Next and Qwen4-35B-A3B: min 20,480) or `0`", default = "0", text = "Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.8-27B and Mistral 5 Nano. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v5` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged. Mistral 5 Nano keeps all index keys on the card and reads only selected K/V rows from RAM during decode ([guide](../models/mistral5.md#memory))."}
+ serve.help = "stay resident and take requests on stdin (the server's mode)"
+ exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp"]}
+ exp.help = "diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\nlogits on stderr; beside_loan=1 makes a prompt read beside decoding slots\nlend cache slots even when the card has room for its buffers"
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index e2f7d9698..031d0ad52 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -120,7 +120,7 @@
+     "ple-inflight": {"type": ["string", "number"], "description": "Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`."},
+     "ple-delay-us": {"type": ["string", "number"], "description": "Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory)."},
+     "kv": {"type": ["string", "number"], "description": "KV storage. Qwen3.8-27B: `int8` takes about half of `fp16`'s memory per position, `nvfp4` about a quarter, on one card and not with `kv-resident` ([guide](../models/qwen38-27b.md#memory)). Flash-Next and Qwen4-35B-A3B: `int8` halves VRAM (recommended for Qwen4-35B-A3B; `fp16`, `int8` and `nvfp4` are the measured values, [guide](../models/qwen4-35b-a3b.md#memory-and-cards)); `nvfp4` is 4-bit after rotation (E2M1 codes with an E4M3 scale per 16 values), about half of `int8`'s memory, and shares windows resident or streamed; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056); `k8v5` rotates both sides and packs K as Q8_0 and V as Q5_1 (Flash-Next 928 bytes per cell, 45.3% of fp16; Qwen3.8-27B 29 KiB per position against `int8`'s 33; Qwen3.6-35B-A3B 9.1 KiB against 10.3); `k8v4` does not run with `kv-resident`, and `k8v5` keeps every cell on one card. DeepSeek: `fp8` rounds as the model's reference (FP8 window rows, FP4 compressed rows and index keys, 920 bytes per position); `fp16` keeps the unrounded values (3,200 bytes per position). Hy4-flash: `fp8` stores the sparse layers' latent rows as FP8, `f32` keeps them in fp32 (twice `fp16`'s memory). Inkling 2 Mini: `fp8` halves the full-attention caches (E4M3, unit scale), `int8` stores signed 8-bit codes with an fp16 scale per 64 channels (18 KiB per position), and `nvfp4` stores E2M1 codes with an E4M3 scale per 16 channels on the 8 full-attention visits (10 KiB per position; fixed sliding-window rings stay FP8; [guide](../models/inkling2.md#memory)). ERNIE-5.5-Flash: `fp8` stores compressed HCA rows (128:1), FP8 MLA-DSA latent rows and MXFP4 indexer keys (~4.5 KB per position vs. ~8.7 KB in `fp16`; [guide](../models/ernie55.md#memory)). Gemma 4: `fp8` stores the attention caches as unit-scale E4M3 ([guide](../models/gemma4.md)). Mistral 5 Nano: `fp8` stores the sparse attention's rows as the release does (E4M3 with a power-of-two scale per 128 channels, 528 bytes per position and layer), `int8` the same rows as signed 8-bit codes with a scale per 128 channels. A model refuses another model's values, naming the accepted ones; `/v1/models` lists them per model as `kv` ([models](models.md#requests-and-turns))."},
+-    "kv-resident": {"type": ["string", "number"], "description": "Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v5` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged."},
++    "kv-resident": {"type": ["string", "number"], "description": "Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.8-27B and Mistral 5 Nano. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v5` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged. Mistral 5 Nano keeps all index keys on the card and reads only selected K/V rows from RAM during decode ([guide](../models/mistral5.md#memory))."},
+     "serve": {"type": "boolean", "description": "stay resident and take requests on stdin (the server's mode)"},
+     "exp": {"type": ["string", "number"], "description": "diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's logits on stderr; beside_loan=1 makes a prompt read beside decoding slots lend cache slots even when the card has room for its buffers"},
+     "gpu-plan": {"type": "boolean", "description": "Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit."},
+diff --git a/docs/configuration/index.md b/docs/configuration/index.md
+index 8b2ce74d1..a24467d10 100644
+--- a/docs/configuration/index.md
++++ b/docs/configuration/index.md
+@@ -142,7 +142,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
+ | --- | --- | --- | --- | --- |
+ | `max-context` | entry or engine | tokens | 8192 | Longest context. Every slot reaches it. The KV cache grows with it. |
+ | `kv` | entry or engine | Flash-Next and Qwen4-35B-A3B: `fp16`, `int8`, `nvfp4`, `k8v4`, `k8v5` (experimental); DeepSeek: `fp8`, `fp16`; Qwen3.8-27B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Qwen3.6-35B-A3B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Hy4-flash: `fp16`, `fp8`, `f32`; Inkling 2 Mini: `fp16`, `fp8`, `int8`, `nvfp4`; ERNIE-5.5-Flash: `fp8`, `fp16`; Gemma 4: `fp16`, `fp8`; Mistral 5 Nano: `fp8`, `int8` | Flash-Next `fp16`, Qwen4-35B-A3B `fp16`, DeepSeek `fp8`, Qwen3.8-27B `fp16`, Qwen3.6-35B-A3B `fp16`, Hy4-flash `fp16`, Inkling 2 Mini `fp16`, ERNIE-5.5-Flash `fp8`, Gemma 4 `fp16`, Mistral 5 Nano `fp8` | KV storage. Qwen3.8-27B: `int8` takes about half of `fp16`'s memory per position, `nvfp4` about a quarter, on one card and not with `kv-resident` ([guide](../models/qwen38-27b.md#memory)). Flash-Next and Qwen4-35B-A3B: `int8` halves VRAM (recommended for Qwen4-35B-A3B; `fp16`, `int8` and `nvfp4` are the measured values, [guide](../models/qwen4-35b-a3b.md#memory-and-cards)); `nvfp4` is 4-bit after rotation (E2M1 codes with an E4M3 scale per 16 values), about half of `int8`'s memory, and shares windows resident or streamed; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056); `k8v5` rotates both sides and packs K as Q8_0 and V as Q5_1 (Flash-Next 928 bytes per cell, 45.3% of fp16; Qwen3.8-27B 29 KiB per position against `int8`'s 33; Qwen3.6-35B-A3B 9.1 KiB against 10.3); `k8v4` does not run with `kv-resident`, and `k8v5` keeps every cell on one card. DeepSeek: `fp8` rounds as the model's reference (FP8 window rows, FP4 compressed rows and index keys, 920 bytes per position); `fp16` keeps the unrounded values (3,200 bytes per position). Hy4-flash: `fp8` stores the sparse layers' latent rows as FP8, `f32` keeps them in fp32 (twice `fp16`'s memory). Inkling 2 Mini: `fp8` halves the full-attention caches (E4M3, unit scale), `int8` stores signed 8-bit codes with an fp16 scale per 64 channels (18 KiB per position), and `nvfp4` stores E2M1 codes with an E4M3 scale per 16 channels on the 8 full-attention visits (10 KiB per position; fixed sliding-window rings stay FP8; [guide](../models/inkling2.md#memory)). ERNIE-5.5-Flash: `fp8` stores compressed HCA rows (128:1), FP8 MLA-DSA latent rows and MXFP4 indexer keys (~4.5 KB per position vs. ~8.7 KB in `fp16`; [guide](../models/ernie55.md#memory)). Gemma 4: `fp8` stores the attention caches as unit-scale E4M3 ([guide](../models/gemma4.md)). Mistral 5 Nano: `fp8` stores the sparse attention's rows as the release does (E4M3 with a power-of-two scale per 128 channels, 528 bytes per position and layer), `int8` the same rows as signed 8-bit codes with a scale per 128 channels. A model refuses another model's values, naming the accepted ones; `/v1/models` lists them per model as `kv` ([models](models.md#requests-and-turns)). |
+-| `kv-resident` | entry or engine | cells (Flash-Next and Qwen4-35B-A3B: min 20,480) or `0` | 0 | Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v5` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged. |
++| `kv-resident` | entry or engine | cells (Flash-Next and Qwen4-35B-A3B: min 20,480) or `0` | 0 | Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.8-27B and Mistral 5 Nano. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v5` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged. Mistral 5 Nano keeps all index keys on the card and reads only selected K/V rows from RAM during decode ([guide](../models/mistral5.md#memory)). |
+ | `rope-scaling` | entry or engine | `none`, `linear`, `yarn` | model's, else `none` | Flash-Next and Qwen3.8-27B. Extend past the trained length (Qwen3.8-27B: `--max-context` up to 262,144 x `rope-scale`). Fixed for the run, and it changes every position's rotation, short prompts too ([precision](../precision/qwen38-27b.md#context-past-262144)). |
+ | `rope-scale` | entry or engine | number | model's, else 1 | Flash-Next and Qwen3.8-27B. Factor for `linear` and `yarn`. |
+ | `rope-freq-base`, `rope-freq-scale` | entry or engine | number | 0 (model's own) | Flash-Next and Qwen3.8-27B. Raw RoPE values. Leave at 0 unless you know them. |
+diff --git a/docs/models/mistral5.md b/docs/models/mistral5.md
+index ecf219ec4..dfd762f3d 100644
+--- a/docs/models/mistral5.md
++++ b/docs/models/mistral5.md
+@@ -73,7 +73,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
+ 
+ ## Memory
+ 
+-The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
++The projections, the head and, by default, the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
+ can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
+ tier can give some experts a permanent home on the card.
+ 
+@@ -98,6 +98,14 @@ If the startup log shows expert homes on the main card and long prompts fall bac
+   conversations do, up to every slot at the whole context; `N` holds N tokens from start (whole conversations of the
+   context and the rest in one); `full` holds every slot at the whole context. Pages above the floor map as conversations
+   grow, and a floor that does not fit is refused with the largest count that does.
++- **Context:** the DeltaProduct state does not grow. Each of eight sparse layers stores 528 bytes of K/V per position
++  in either FP8 or int8. The optional MTP block stores 1,024 bytes in BF16. Each layer also stores a 132-byte index key
++  aligned to 144 bytes. With MTP that totals 6,544 bytes per position, besides about 201 MiB of state per slot.
++- **Streaming:** set `--kv-resident N` to keep the first N positions of each slot and all index keys on the card.
++  The remaining K/V rows grow and shrink in pinned RAM in pages of 2,048 positions (10.25 MiB each with MTP).
++  Decode reads selected rows across the bus, which can slow generation. Long prompts can temporarily stage one layer's
++  tail on the card. The shared pool budgets a prefix for each slot, so reducing VRAM needs N times the slot count
++  below the context limit. Zero (default) or N at least the context limit keeps everything resident.
+ - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
+   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
+   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
+@@ -166,6 +174,7 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
+ - `--kv fp8|int8`: the attention cache's rows (default fp8).
+ - `--kv-pool on|N|full`: the KV floor held from start (default `on`: none; the pool grows up to `max-running` slots at
+   `max-context`). `N` is a token count (whole conversations and the rest in one); `full` is every slot at the whole context.
++- `--kv-resident N`: positions per slot to keep on the card ([memory](#memory), default 0 keeps all).
+ 
+ ## Speed
+ 
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index 09fd343dc..40363cb89 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 81a3b69e2083756070c31aee21b7524f4ff85b67c8a1323c6c6e89b46aed5c42
++// table sha256 f8f53090694d989bb687beddb4f5ba213c96cfab70f4f9fbad9b7520250382ea
+ // models sha256 ddf978cf5d9b0b167416fe91f83a875e193b79a6912acdb76b4f195db56ed846
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+@@ -81,7 +81,7 @@ BASALT_FLAG(image_at, "--image-at", I64, true, false, 0x0, 0x0, 0, "", "", "basa
+ BASALT_FLAG(image_pad_id, "--image-pad-id", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(kv, "--kv", String, false, false, 0x2ff, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+-BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", "", "basalt")
++BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0x20d, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG_COMMAND(list_flags, "--list-flags")
+ BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
+ BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
+diff --git a/include/basalt/models/mistral5/kernels.hpp b/include/basalt/models/mistral5/kernels.hpp
+index b4caa95cf..ec7bcd2f2 100644
+--- a/include/basalt/models/mistral5/kernels.hpp
++++ b/include/basalt/models/mistral5/kernels.hpp
+@@ -221,17 +221,28 @@ constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t)
+ /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
+ constexpr size_t kIdxRowBytes = kIdxDim + 4;
+ 
+-/// One SDSA layer's caches: rows by position.
++inline constexpr int kKvPage = 2048;   // positions per mapped page, per layer
++struct KvRows {
++    uint8_t* kv;
++    uint8_t* const* pages;   // device table of mapped pages, null for a fully resident cache
++};
++
++/// One SDSA layer's caches, with separate index and K/V strides when streaming.
+ struct SdsaCache {
+-    uint8_t* kv = nullptr;       ///< position p's row at kv + p * kv_stride()
++    uint8_t* kv = nullptr;       ///< resident row p at kv + p * kv_stride()
+     uint8_t* idx = nullptr;      ///< position p's indexer key at idx + p * idx_stride()
+     KvFmt fmt = KvFmt::Fp8;
+     /// The cell stride: a position's cells of every cache side by side in one range (core::PooledKv::add_cells), each
+     /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
+     int64_t cs = 0;
++    int64_t index_cs = 0;     ///< separate index range when streaming
++    int resident = 0;         ///< first mapped position
++    uint8_t** pages = nullptr;
++    uint8_t* staged = nullptr;   ///< optional packed prompt copy of rows from resident on
++    KvRows rows() const { return {kv, pages}; }
+ };
+ constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
+-constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
++constexpr int64_t idx_stride(const SdsaCache& c) { return c.index_cs ? c.index_cs : c.cs ? c.cs : (int64_t) kIdxRowBytes; }
+ 
+ /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
+ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+@@ -246,7 +257,7 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
+ /// kv_store and idx_prepare of a batch window's rows in one launch each, every row into its own session's cache: row r's
+ /// cache bases are row_kv[r] (keys and values) and row_ik[r] (indexer keys); `c` gives the format and the cell stride, the
+ /// same for every cache. Each row is the bits of the per-cache launches.
+-void kv_store_rows(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const uint8_t* const* row_kv,
++void kv_store_rows(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const KvRows* row_kv,
+                    const SdsaCache& c, void* stream);
+ void idx_prepare_rows(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
+                       const int32_t* pos, int rows, int heads, float head_scale, const uint8_t* const* row_ik,
+@@ -267,14 +278,14 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
+ /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at
+ /// `ld_q` floats a row, scores q . k * scale, softmax in fp32, into out [rows][heads][256]. The keys go in fixed chunks,
+ /// each a block, merged in order by a second kernel. With `row_kv` (device [rows]) row r reads its keys and values at
+-/// row_kv[r] (c's format and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
++/// row_kv[r] (c's format, split and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
+ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
+-                 const uint8_t* const* row_kv = nullptr);
++                 const KvRows* row_kv = nullptr);
+ /// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
+ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
+-                      const uint8_t* const* row_kv = nullptr);
++                      const KvRows* row_kv = nullptr);
+ /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
+ /// no chunk split), no scratch.
+ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+diff --git a/src/models/mistral5/cell_image.hpp b/src/models/mistral5/cell_image.hpp
+new file mode 100644
+index 000000000..80c9be622
+--- /dev/null
++++ b/src/models/mistral5/cell_image.hpp
+@@ -0,0 +1,89 @@
++// A Mistral 5 conversation's position-indexed buffers for parking and swap.
++#pragma once
++
++#include "basalt/core/conversation_cache.hpp"
++#include "basalt/core/pooled_kv.hpp"
++#include "basalt/models/mistral5/kernels.hpp"
++
++#include <algorithm>
++#include <cstring>
++#include <type_traits>
++#include <vector>
++
++namespace basalt::models::mistral5 {
++
++// The store can cut each buffer at any position. Keep the resident image unchanged. A split image has one
++// buffer for the index range and one per layer for its packed K/V, including the optional BF16 draft layer.
++// A page boundary or a change in the number of resident positions does not change the image.
++struct CellImage {
++    uint8_t* cells;
++    int64_t stride;
++    const std::vector<SdsaCache>& caches;
++    const SdsaCache& draft;
++    const std::vector<uint8_t*>& mapped;
++
++    bool split() const { return !caches.empty() && caches.front().pages; }
++    int format() const { return split() ? 0x4d38 : 0x4d35; }   // reject the old layer-major single buffer
++    size_t count() const { return split() ? 1 + caches.size() + (draft.pages ? 1 : 0) : 1; }
++    const SdsaCache& layer(size_t i) const { return i == caches.size() ? draft : caches[i]; }
++    int64_t row_bytes(size_t part) const {
++        if (!split()) return stride;
++        return part == 0 ? caches.front().index_cs : (int64_t) kv_row_bytes(layer(part - 1).fmt);
++    }
++
++    void allocate(std::vector<core::ConversationKv>& kv, int64_t positions) const {
++        kv.clear();
++        kv.resize(count());
++        for (size_t i = 0; i < kv.size(); ++i) {
++            auto& k = kv[i];
++            k.format = format();
++            k.page_size = 1;
++            k.cells = positions;
++            k.head_dim = row_bytes(i);
++            k.k.resize_for_overwrite((size_t) positions * (size_t) k.head_dim);
++        }
++    }
++
++    bool matches(const std::vector<core::ConversationKv>& kv, int64_t positions) const {
++        if (kv.size() != count()) return false;
++        for (size_t i = 0; i < kv.size(); ++i) {
++            const auto& k = kv[i];
++            if (k.format != format() || k.page_size != 1 || k.cells != positions || k.head_dim != row_bytes(i) ||
++                k.k.size() < (size_t) positions * (size_t) k.head_dim) return false;
++        }
++        return true;
++    }
++
++    template <class Image>
++    bool transfer(Image& kv, int64_t positions) const {
++        constexpr bool save = !std::is_const_v<Image>;
++        const auto device = [&](auto& buf, uint8_t* base, size_t bytes, size_t row, int64_t cs) {
++            return buf.visit(0, bytes, [&](auto* p, size_t n, size_t at) {
++                return core::cells_copy(const_cast<uint8_t*>(p), base, at, n, row, cs, save);
++            });
++        };
++        if (!device(kv[0].k, cells, (size_t) positions * (size_t) row_bytes(0), 1, 0)) return false;
++        size_t layer_offset = 0;
++        for (size_t part = 1; part < kv.size(); ++part) {
++            const auto& c = layer(part - 1);
++            auto& buf = kv[part].k;
++            const size_t rb = kv_row_bytes(c.fmt);
++            const int64_t prefix = std::min<int64_t>(positions, c.resident);
++            if (!device(buf, c.kv, (size_t) prefix * rb, rb, c.cs)) return false;
++            for (int64_t pos = prefix; pos < positions; pos += kKvPage) {
++                uint8_t* page = mapped[(size_t) (pos - prefix) / kKvPage] + layer_offset;
++                const size_t bytes = (size_t) std::min<int64_t>(kKvPage, positions - pos) * rb;
++                const size_t offset = (size_t) pos * rb;
++                if (!buf.visit(offset, bytes, [&](auto* p, size_t n, size_t at) {
++                        if constexpr (save) std::memcpy(p, page + (at - offset), n);
++                        else std::memcpy(page + (at - offset), p, n);
++                        return true;
++                    })) return false;
++            }
++            layer_offset += kKvPage * rb;
++        }
++        return true;
++    }
++};
++
++}  // namespace basalt::models::mistral5
+diff --git a/src/models/mistral5/cell_image_test.cpp b/src/models/mistral5/cell_image_test.cpp
+new file mode 100644
+index 000000000..2daa2c90b
+--- /dev/null
++++ b/src/models/mistral5/cell_image_test.cpp
+@@ -0,0 +1,168 @@
++// A cut of a parked split cache must restore the same cells as a save at the shorter position.
++#include "models/mistral5/cell_image.hpp"
++
++#include "basalt/core/conversation_store.hpp"
++#include "basalt/platform/system.hpp"
++
++#include <cuda_runtime.h>
++
++#include <cstdio>
++#include <filesystem>
++#include <numeric>
++#include <stdexcept>
++#include <utility>
++
++namespace {
++using namespace basalt::models::mistral5;
++using namespace basalt::core;
++
++void check(bool ok, const char* what) {
++    if (!ok) throw std::runtime_error(what);
++}
++
++void gpu(cudaError_t e) { check(e == cudaSuccess, cudaGetErrorString(e)); }
++
++constexpr int kPositions = 9216;
++constexpr int cuts[] = {127, 128, 129, 2175, 2176, 2177, 4096};
++
++struct Cache {
++    std::vector<SdsaCache> layers;
++    SdsaCache draft;
++    std::vector<uint8_t*> pages;
++    uint8_t *index = nullptr, *prefix = nullptr;
++    int resident;
++    int64_t index_cs, kv_cs;
++
++    Cache(bool mtp, int split)
++        : layers(8), resident(split), index_cs((8 + mtp) * 144),
++          kv_cs(8 * kv_row_bytes(KvFmt::Fp8) + (mtp ? kv_row_bytes(KvFmt::Bf16) : 0)) {
++        gpu(cudaMalloc(&index, kPositions * index_cs));
++        gpu(cudaMalloc(&prefix, resident * kv_cs));
++        for (int pos = resident; pos < kPositions; pos += kKvPage) {
++            uint8_t* page = nullptr;
++            gpu(cudaHostAlloc(&page, kKvPage * kv_cs, cudaHostAllocMapped));
++            pages.push_back(page);
++        }
++        for (size_t i = 0; i < layers.size() + mtp; ++i) {
++            auto& c = i == layers.size() ? draft : layers[i];
++            c.fmt = i == layers.size() ? KvFmt::Bf16 : KvFmt::Fp8;
++            c.cs = kv_cs;
++            c.index_cs = index_cs;
++            c.kv = prefix + i * kv_row_bytes(KvFmt::Fp8);
++            c.resident = resident;
++            c.pages = pages.data();
++        }
++    }
++    ~Cache() {
++        cudaFree(index);
++        cudaFree(prefix);
++        for (auto* p : pages) cudaFreeHost(p);
++    }
++    CellImage image() const { return {index, index_cs + kv_cs, layers, draft, pages}; }
++
++    void fill(bool clear) {
++        const auto bytes = [&](uint8_t* p, size_t n, size_t seed) {
++            for (size_t i = 0; i < n; ++i) p[i] = clear ? 0 : (uint8_t) ((i + i / 251 + seed) % 251 + 1);
++        };
++        std::vector<uint8_t> tmp(kPositions * index_cs);
++        bytes(tmp.data(), tmp.size(), 17);
++        gpu(cudaMemcpy(index, tmp.data(), tmp.size(), cudaMemcpyHostToDevice));
++        bytes(tmp.data(), resident * kv_cs, 29);
++        gpu(cudaMemcpy(prefix, tmp.data(), resident * kv_cs, cudaMemcpyHostToDevice));
++        for (size_t j = 0; j < pages.size(); ++j) bytes(pages[j], kKvPage * kv_cs, 43 + j);
++    }
++};
++
++std::vector<ConversationKv> save(const CellImage& image, int n) {
++    std::vector<ConversationKv> kv;
++    image.allocate(kv, n);
++    check(image.transfer(kv, n), "capture");
++    return kv;
++}
++
++void resident_image() {
++    Cache src(false, 128);
++    src.fill(false);
++    // The original resident layout is a single interleaved device range.
++    const std::vector<SdsaCache> layers(8);
++    const SdsaCache draft{};
++    const std::vector<uint8_t*> pages;
++    const CellImage image{src.index, src.index_cs, layers, draft, pages};
++    const auto kv = save(image, 4096);
++    check(kv.size() == 1 && kv.front().format == 0x4d35 && image.matches(kv, 4096), "resident format");
++    gpu(cudaMemset(src.index, 0, 4096 * src.index_cs));
++    check(image.transfer(kv, 4096) && save(image, 4096).front().k == kv.front().k, "resident restore");
++}
++
++void test(bool mtp) {
++    // With a drafter, also move the split across the restored rows.
++    Cache src(mtp, 128), dst(mtp, mtp ? 257 : 128);
++    src.fill(false);
++    const auto path = std::filesystem::temp_directory_path() /
++                      ("basalt-mistral5-cells-" + std::to_string(basalt::platform::process_id()) + (mtp ? "-mtp" : "-solo"));
++    check(std::filesystem::create_directory(path), "temporary directory");
++    const auto utf8 = path.u8string();
++    const std::string dir(utf8.begin(), utf8.end());
++    std::string err;
++    std::vector<int32_t> ids(kPositions);
++    std::iota(ids.begin(), ids.end(), 1);
++    {
++        ConversationStore store;
++        if (!store.open(dir, 42, 1ull << 30, err)) throw std::runtime_error(err);
++        SavedConversation s;
++        s.layer_hi = 8;
++        s.live.ids = ids;
++        s.live.state_a.resize(64);
++        for (int n : cuts) {
++            auto& cp = s.checkpoints.emplace_back();
++            cp.ids.assign(ids.begin(), ids.begin() + n);
++            cp.state_a.resize(64);
++        }
++        s.kv = save(src.image(), kPositions);
++        check(store.put(std::move(s), 1ull << 30), "queue image");
++        store.flush();
++        check(store.stats().written == 1, "write image");
++    }
++    {
++        ConversationStore store;
++        if (!store.open(dir, 42, 1ull << 30, err)) throw std::runtime_error(err);
++        const auto restore = [&](int n) {
++            std::vector<int32_t> branch(ids.begin(), ids.begin() + n);
++            branch.push_back(-1);
++            const auto match = store.best(branch.data(), branch.size(), {}, true);
++            check(match.tokens == n, "match checkpoint");
++            SavedConversation got;
++            if (!store.load(match, got, err)) throw std::runtime_error(err);
++            const auto& kv = got.kv;
++            dst.fill(true);
++            const auto image = dst.image();
++            check(image.matches(kv, n) && image.transfer(kv, n), "restore");
++            const auto want = save(src.image(), n), actual = save(image, n);
++            for (size_t i = 0; i < want.size(); ++i)
++                check(want[i].k == actual[i].k, "restored bytes differ from a direct save");
++            got.kv.front().format = 0x4d36;
++            check(!image.matches(kv, n), "accepted the old split format");
++            got.kv.front().format = image.format();
++            got.kv.back().k.pop_back();
++            check(!image.matches(kv, n), "accepted a truncated layer");
++        };
++        for (int n : cuts) restore(n);
++        restore(kPositions);
++    }
++    std::filesystem::remove_all(path);
++}
++
++}  // namespace
++
++int main() {
++    try {
++        resident_image();
++        test(false);
++        test(true);
++    } catch (const std::exception& e) {
++        std::printf("mistral5_cell_image_test: %s\n", e.what());
++        return 1;
++    }
++    std::puts("mistral5_cell_image_test: all passed");
++    return 0;
++}
+diff --git a/src/models/mistral5/kernels/kernels_parity.cpp b/src/models/mistral5/kernels/kernels_parity.cpp
+index da5e57589..3e44d0eac 100644
+--- a/src/models/mistral5/kernels/kernels_parity.cpp
++++ b/src/models/mistral5/kernels/kernels_parity.cpp
+@@ -651,11 +651,11 @@ void test_sdsa(KvFmt fmt) {
+             sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o5, nullptr);
+             const auto o5 = host(d_o5, (size_t) R * heads * D), sc2 = host(d_sc2, (size_t) P * lds);
+             // a launch's rows from a table of caches (as a batch's conversations): each row the same bits
+-            const uint8_t* tab_h[64];
+-            for (int r = 0; r < R; ++r) tab_h[r] = c2.kv;
+-            const uint8_t** tab = nullptr;
+-            cudaMalloc((void**) &tab, sizeof(void*) * (size_t) R);
+-            cudaMemcpy(tab, tab_h, sizeof(void*) * (size_t) R, cudaMemcpyHostToDevice);
++            KvRows tab_h[64];
++            for (int r = 0; r < R; ++r) tab_h[r] = c2.rows();
++            KvRows* tab = nullptr;
++            cudaMalloc((void**) &tab, sizeof(KvRows) * (size_t) R);
++            cudaMemcpy(tab, tab_h, sizeof(KvRows) * (size_t) R, cudaMemcpyHostToDevice);
+             float* d_o6 = zeros<float>((size_t) R * heads * D);
+             SdsaCache none = c2;
+             none.kv = nullptr;
+diff --git a/src/models/mistral5/kernels/sdsa.cu b/src/models/mistral5/kernels/sdsa.cu
+index 18d55e48e..6e527a787 100644
+--- a/src/models/mistral5/kernels/sdsa.cu
++++ b/src/models/mistral5/kernels/sdsa.cu
+@@ -74,15 +74,15 @@ __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
+ }
+ 
+ // A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's.
++template <bool Split>
+ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
+-                               const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
++                               const int32_t* __restrict__ pos, KvView<Split> cache, KvFmt f) {
+     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
+     float x[4];
+ #pragma unroll
+     for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
+-    const KvFmt f = (KvFmt) fmt;
+-    uint8_t* row = cache + (size_t) pos[r] * cs;
++    uint8_t* row = cache.row(pos[r], kv_row_bytes(f));
+     if (f == KvFmt::Bf16) {
+         uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
+ #pragma unroll
+@@ -96,10 +96,11 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
+     if (lane == 0) reinterpret_cast<float*>(row + 2 * kSdsaHeadDim)[g] = s;
+ }
+ 
++template <bool Split>
+ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
+-                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
++                                const int32_t* __restrict__ pos, KvView<Split> cache, KvFmt f) {
+     bk::pdl_wait();
+-    kv_store_stage(k, v, ld, pos, cache, cs, fmt);
++    kv_store_stage(k, v, ld, pos, cache, f);
+ }
+ 
+ // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
+@@ -154,11 +155,12 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
+ }
+ 
+ // The two above over a batch window's rows, each row's cache base from a table (row r: row_kv[r], row_ik[r]).
++template <bool Split>
+ __global__ void kv_store_rows_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
+-                                     const int32_t* __restrict__ pos, const uint8_t* const* __restrict__ row_kv, int64_t cs,
+-                                     int fmt) {
++                                     const int32_t* __restrict__ pos, const KvRows* __restrict__ row_kv, size_t cs,
++                                     int resident, KvFmt f) {
+     bk::pdl_wait();
+-    kv_store_stage(k, v, ld, pos, const_cast<uint8_t*>(row_kv[blockIdx.x]), cs, fmt);
++    kv_store_stage(k, v, ld, pos, KvView<Split>{row_kv[blockIdx.x], cs, resident, nullptr}, f);
+ }
+ 
+ __global__ void idx_prepare_rows_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
+@@ -497,27 +499,27 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_groups_kernel(
+                           [&](int rank, int64_t i, uint32_t) { sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu); });
+ }
+ 
+-template <KvFmt F>
++template <KvFmt F, bool Split>
+ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(const float* __restrict__ q, int64_t ld_q,
+                                                                  const int32_t* __restrict__ pos,
+                                                                  const int32_t* __restrict__ sel, int heads, int top_k,
+-                                                                 float scale, const uint8_t* __restrict__ cache0,
+-                                                                 const uint8_t* const* __restrict__ row_cache, int64_t cs,
++                                                                 float scale, KvView<Split> cache,
++                                                                 const KvRows* __restrict__ row_cache,
+                                                                  int chunks, Part* __restrict__ parts,
+                                                                  float* __restrict__ outs, int r0) {
+     bk::pdl_wait();
+-    const uint8_t* __restrict__ cache = row_cache ? row_cache[r0 + blockIdx.y] : cache0;
+-    attend_tiles_stage<F, false>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks, parts, outs, nullptr, r0);
++    if (row_cache) cache.rows = row_cache[r0 + blockIdx.y];
++    attend_tiles_stage<F, false>(q, ld_q, pos, sel, heads, top_k, scale, cache, chunks, parts, outs, nullptr, r0);
+ }
+ 
+-template <KvFmt F>
++template <KvFmt F, bool Split>
+ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_kernel(const float* __restrict__ q, int64_t ld_q,
+                                                                       const int32_t* __restrict__ pos,
+                                                                       const int32_t* __restrict__ sel, int heads,
+                                                                       int top_k, float scale,
+-                                                                      const uint8_t* __restrict__ cache, int64_t cs,
++                                                                      KvView<Split> cache,
+                                                                       float* __restrict__ out, int r0) {
+-    attend_tiles_stage<F, true>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr, nullptr, out, r0);
++    attend_tiles_stage<F, true>(q, ld_q, pos, sel, heads, top_k, scale, cache, 1, nullptr, nullptr, out, r0);
+ }
+ 
+ template <bool Q8>
+@@ -580,10 +582,28 @@ int top_chunks(int rows, int top_k, int64_t max_keys, cudaStream_t stream) {
+     return (int) std::max<int64_t>(1, std::min<int64_t>({by_keys, sms / std::max(rows, 1), kTopMaxChunks}));
+ }
+ 
++template <bool Split>
++KvView<Split> view(const SdsaCache& c) {
++    return {c.rows(), (size_t) kv_stride(c), c.resident, c.staged};
++}
++
++template <class Launch>
++void dispatch_cache(const SdsaCache& c, const Launch& launch) {
++    const auto run = [&]<bool Split>() {
++        switch (c.fmt) {
++            case KvFmt::Fp8: launch.template operator()<KvFmt::Fp8, Split>(); break;
++            case KvFmt::Int8: launch.template operator()<KvFmt::Int8, Split>(); break;
++            case KvFmt::Bf16: launch.template operator()<KvFmt::Bf16, Split>(); break;
++        }
++    };
++    if (c.pages) run.template operator()<true>();
++    else run.template operator()<false>();
++}
++
+ template <bool Q8>
+ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
+                         int top_k, float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out,
+-                        bk::Q81Fm* out_q8, void* stream, const uint8_t* const* row_kv) {
++                        bk::Q81Fm* out_q8, void* stream, const KvRows* row_kv) {
+     if (rows <= 0) return;
+     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend: too many heads");
+     const int chunks = attn_chunks(top_k, max_keys);
+@@ -592,24 +612,14 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const
+     float* outs = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) +
+                                            (((size_t) slice * chunks * kSdsaMaxHeads * sizeof(Part) + 255) & ~(size_t) 255));
+     const cudaStream_t st = (cudaStream_t) stream;
+-    const int64_t cs = kv_stride(c);
+     for (int r0 = 0; r0 < rows; r0 += slice) {
+         const int n = std::min(slice, rows - r0);
+         const dim3 agrid((unsigned) chunks, (unsigned) n);
+-        switch (c.fmt) {
+-            case KvFmt::Fp8:
+-                bk::launch_pdl(attend_kernel<KvFmt::Fp8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
+-                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+-                break;
+-            case KvFmt::Int8:
+-                bk::launch_pdl(attend_kernel<KvFmt::Int8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
+-                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+-                break;
+-            case KvFmt::Bf16:
+-                bk::launch_pdl(attend_kernel<KvFmt::Bf16>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
+-                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+-                break;
+-        }
++        const auto launch = [&]<KvFmt F, bool Split>() {
++            bk::launch_pdl(attend_kernel<F, Split>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
++                           scale, view<Split>(c), row_kv, chunks, parts, outs, r0);
++        };
++        dispatch_cache(c, launch);
+         const dim3 mgrid((unsigned) heads, (unsigned) n);
+         bk::launch_pdl(merge_kernel<Q8>, mgrid, dim3(kAttnThreads), 0, st, pos, heads, top_k, chunks, parts, outs, out,
+                        out_q8, r0);
+@@ -621,8 +631,12 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const
+ 
+ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
+     if (rows <= 0) return;
+-    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c),
+-                   (int) c.fmt);
++    const auto launch = [&]<bool Split>() {
++        bk::launch_pdl(kv_store_kernel<Split>, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos,
++                       view<Split>(c), c.fmt);
++    };
++    if (c.pages) launch.template operator()<true>();
++    else launch.template operator()<false>();
+     check("kv_store");
+ }
+ 
+@@ -636,11 +650,15 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
+     check("idx_prepare");
+ }
+ 
+-void kv_store_rows(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const uint8_t* const* row_kv,
++void kv_store_rows(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const KvRows* row_kv,
+                    const SdsaCache& c, void* stream) {
+     if (rows <= 0) return;
+-    bk::launch_pdl(kv_store_rows_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, row_kv, kv_stride(c),
+-                   (int) c.fmt);
++    if (c.pages)
++        bk::launch_pdl(kv_store_rows_kernel<true>, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, row_kv,
++                       (size_t) kv_stride(c), c.resident, c.fmt);
++    else
++        bk::launch_pdl(kv_store_rows_kernel<false>, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, row_kv,
++                       (size_t) kv_stride(c), c.resident, c.fmt);
+     check("kv_store_rows");
+ }
+ 
+@@ -738,34 +756,23 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
+     if (rows <= 0) return;
+     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
+     const cudaStream_t st = (cudaStream_t) stream;
+-    const int64_t cs = kv_stride(c);
+-    switch (c.fmt) {
+-        case KvFmt::Fp8:
+-            attend_rows_kernel<KvFmt::Fp8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+-                                                                                     c.kv, cs, out, 0);
+-            break;
+-        case KvFmt::Int8:
+-            attend_rows_kernel<KvFmt::Int8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+-                                                                                      c.kv, cs, out, 0);
+-            break;
+-        case KvFmt::Bf16:
+-            attend_rows_kernel<KvFmt::Bf16><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
+-                                                                                      c.kv, cs, out, 0);
+-            break;
+-    }
++    dispatch_cache(c, [&]<KvFmt F, bool Split>() {
++        attend_rows_kernel<F, Split><<<(unsigned) rows, kAttnThreads, 0, st>>>(
++            q, ld_q, pos, sel, heads, top_k, scale, view<Split>(c), out, 0);
++    });
+     check("sdsa_attend_rows");
+ }
+ 
+ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
+-                 const uint8_t* const* row_kv) {
++                 const KvRows* row_kv) {
+     launch_sdsa_attend<false>(q, ld_q, pos, sel, rows, heads, top_k, scale, c, max_keys, scratch, out, nullptr, stream,
+                               row_kv);
+ }
+ 
+ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
+-                      const uint8_t* const* row_kv) {
++                      const KvRows* row_kv) {
+     launch_sdsa_attend<true>(q, ld_q, pos, sel, rows, heads, top_k, scale, c, max_keys, scratch, nullptr,
+                              static_cast<bk::Q81Fm*>(out_q8), stream, row_kv);
+ }
+diff --git a/src/models/mistral5/kernels/sdsa_attend.cuh b/src/models/mistral5/kernels/sdsa_attend.cuh
+index 0c81a0fda..2282c15ec 100644
+--- a/src/models/mistral5/kernels/sdsa_attend.cuh
++++ b/src/models/mistral5/kernels/sdsa_attend.cuh
+@@ -109,26 +109,46 @@ __device__ __forceinline__ float4 load_f4_checked(const uint8_t* p, bool aligned
+     return make_float4(f[0], f[1], f[2], f[3]);
+ }
+ 
+-template <KvFmt F>
+-__device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ cache, size_t rb, bool aligned16,
++// Positions come from the device even when a captured window crosses the split.
++template <bool Split>
++struct KvView {
++    KvRows rows;
++    size_t stride;
++    int resident;
++    uint8_t* staged;
++
++    __device__ __forceinline__ uint8_t* row(int key, size_t bytes) const {
++        if constexpr (Split) {
++            if (key >= resident) {
++                const int p = key - resident;
++                if (staged) return staged + (size_t) p * bytes;
++                return rows.pages[p / kKvPage] + (size_t) (p % kKvPage) * bytes;
++            }
++        }
++        return rows.kv + (size_t) key * stride;
++    }
++};
++
++template <KvFmt F, bool Split>
++__device__ __forceinline__ RawTile<F> load_raw_part(KvView<Split> cache, bool aligned16,
+                                                     int32_t k_idx0, int32_t k_idx1, int part, int e_off) {
+     RawTile<F> r{};
+     if constexpr (F == KvFmt::Bf16) {
+         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off) * 2;
+         if (k_idx0 >= 0) {
+-            const uint8_t* p = cache + (size_t) k_idx0 * rb + boff;
++            const uint8_t* p = cache.row(k_idx0, kv_row_bytes(F)) + boff;
+             r.a0 = load_u4_checked(p, aligned16);
+             r.a0b = load_u4_checked(p + 16, aligned16);
+         }
+         if (k_idx1 >= 0) {
+-            const uint8_t* p = cache + (size_t) k_idx1 * rb + boff;
++            const uint8_t* p = cache.row(k_idx1, kv_row_bytes(F)) + boff;
+             r.a1 = load_u4_checked(p, aligned16);
+             r.a1b = load_u4_checked(p + 16, aligned16);
+         }
+     } else {
+         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off);
+-        if (k_idx0 >= 0) r.a0 = load_u4_checked(cache + (size_t) k_idx0 * rb + boff, aligned16);
+-        if (k_idx1 >= 0) r.a1 = load_u4_checked(cache + (size_t) k_idx1 * rb + boff, aligned16);
++        if (k_idx0 >= 0) r.a0 = load_u4_checked(cache.row(k_idx0, kv_row_bytes(F)) + boff, aligned16);
++        if (k_idx1 >= 0) r.a1 = load_u4_checked(cache.row(k_idx1, kv_row_bytes(F)) + boff, aligned16);
+     }
+     return r;
+ }
+@@ -149,10 +169,10 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem& sm
+ // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
+ // WHOLE_ROW == false: chunk c of row r0 + blockIdx.y into parts/outs; WHOLE_ROW == true: all keys of row r0 + blockIdx.x
+ // normalised directly into out.
+-template <KvFmt F, bool WHOLE_ROW>
++template <KvFmt F, bool WHOLE_ROW, bool Split>
+ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
+                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
+-                                   const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
++                                   KvView<Split> cache, int chunks, Part* __restrict__ parts,
+                                    float* __restrict__ outs, float* __restrict__ out, int r0) {
+     const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
+     const int r = r0 + rs;
+@@ -162,7 +182,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
+     const int32_t k0 = WHOLE_ROW ? 0 : c * kAttnChunk;
+     if (k0 >= nk) return;
+     const int32_t k1 = WHOLE_ROW ? nk : min(nk, k0 + kAttnChunk);
+-    const bool aligned16 = ((((uintptr_t) cache) | rb) & 15u) == 0u;
++    const bool aligned16 = ((((uintptr_t) cache.rows.kv) | cache.stride) & 15u) == 0u;
+     __shared__ __align__(16) AttnSmem sm;
+     const int tid = (int) threadIdx.x;
+     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+@@ -179,7 +199,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
+         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);
+         if constexpr (F == KvFmt::Bf16) return make_float4(1.f, 1.f, 1.f, 1.f);
+         const int32_t key = key_at(t_base, tid);
+-        return load_f4_checked(cache + (size_t) key * rb + 2 * kSdsaHeadDim, aligned16);
++        return load_f4_checked(cache.row(key, kv_row_bytes(F)) + 2 * kSdsaHeadDim, aligned16);
+     };
+ 
+     uint32_t qa[8][4];
+@@ -203,7 +223,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
+     int nt = min(kAttnKeys, k1 - k0);
+     int32_t k_idx0 = kk0 < nt ? key_at(k0, kk0) : -1;
+     int32_t k_idx1 = kk1 < nt ? key_at(k0, kk1) : -1;
+-    RawTile<F> rk = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 0, e_off);
++    RawTile<F> rk = load_raw_part<F>(cache, aligned16, k_idx0, k_idx1, 0, e_off);
+     float4 sc_reg = load_scales(k0, nt);
+ 
+     float o[4][4] = {};
+@@ -218,7 +238,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
+         __syncthreads();
+ 
+         // Issue V global loads into registers so memory latency overlaps with QK^T MMA.
+-        const RawTile<F> rv = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 1, e_off);
++        const RawTile<F> rv = load_raw_part<F>(cache, aligned16, k_idx0, k_idx1, 1, e_off);
+ 
+         {
+             float acc[4] = {};
+@@ -275,7 +295,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
+             nt = min(kAttnKeys, k1 - t_next);
+             k_idx0 = kk0 < nt ? key_at(t_next, kk0) : -1;
+             k_idx1 = kk1 < nt ? key_at(t_next, kk1) : -1;
+-            rk = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 0, e_off);
++            rk = load_raw_part<F>(cache, aligned16, k_idx0, k_idx1, 0, e_off);
+             sc_reg = load_scales(t_next, nt);
+         }
+ 
+diff --git a/src/models/mistral5/kernels/sdsa_parity.cpp b/src/models/mistral5/kernels/sdsa_parity.cpp
+index 0d57687d0..43b3fd72f 100644
+--- a/src/models/mistral5/kernels/sdsa_parity.cpp
++++ b/src/models/mistral5/kernels/sdsa_parity.cpp
+@@ -495,6 +495,35 @@ void bench_idx_topk_depth(cudaStream_t st) {
+     for (void* p : {(void*) d_sc, (void*) d_sel, d_scr}) cudaFree(p);
+ }
+ 
++// Give the prefix exactly its strided rows. Separate mapped allocations catch reads across a page.
++struct SplitCache {
++    SdsaCache c{};
++    std::vector<uint8_t*> pages;
++    SplitCache(KvFmt fmt, int prefix, int64_t keys) {
++        const size_t rb = kv_row_bytes(fmt);
++        c.fmt = fmt;
++        c.cs = (int64_t) rb + 192;
++        c.resident = prefix;
++        c.kv = zeros<uint8_t>((size_t) prefix * c.cs);
++        std::vector<uint8_t*> table;
++        for (int64_t i = prefix; i < keys; i += kKvPage) {
++            uint8_t *page = nullptr, *mapped = nullptr;
++            ck(cudaHostAlloc((void**) &page, kKvPage * rb, cudaHostAllocMapped), "mapped KV");
++            ck(cudaHostGetDevicePointer((void**) &mapped, page, 0), "mapped KV pointer");
++            std::memset(page, 0, kKvPage * rb);
++            pages.push_back(page);
++            table.push_back(mapped);
++        }
++        c.pages = dev(table);
++    }
++    ~SplitCache() {
++        cudaFree(c.kv);
++        cudaFree(c.pages);
++        cudaFree(c.staged);
++        for (auto* p : pages) cudaFreeHost(p);
++    }
++};
++
+ void test_attend_and_q8_parity(cudaStream_t st) {
+     constexpr int kHeads = 16, kTop = 2048;
+     const int64_t n_keys = 4096;
+@@ -513,7 +542,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
+     for (int r = 0; r < 16; ++r) {
+         for (int i = 0; i < kTop; ++i) sel_h[(size_t) r * kTop + i] = (int32_t) ((i * 2 + r) % n_keys);
+     }
+-    const std::vector<int32_t> qpos_h = {0, 31, 128, 2500, 127, 2047, 3999, 512, 3500, 64, 2048, 4095, 15, 1999, 3000, 2049};
++    const std::vector<int32_t> qpos_h = {0, 31, 128, 2500, 127, 2047, 3999, 512, 3500, 129, 2048, 4095, 2175, 2176, 3000, 2049};
+ 
+     float* d_k = dev(k_in);
+     float* d_v = dev(v_in);
+@@ -596,8 +625,8 @@ void test_attend_and_q8_parity(cudaStream_t st) {
+             kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, c_a, st);
+             kv_store(d_k2, d_v2, kSdsaHeadDim, d_all_pos, (int) n_keys, c_b, st);
+ 
+-            const uint8_t* h_tab[4] = {c_a.kv, c_b.kv, c_a.kv, c_b.kv};
+-            const uint8_t** d_tab = nullptr;
++            const KvRows h_tab[4] = {c_a.rows(), c_b.rows(), c_a.rows(), c_b.rows()};
++            KvRows* d_tab = nullptr;
+             ck(cudaMalloc((void**) &d_tab, sizeof(h_tab)), "malloc tab");
+             ck(cudaMemcpyAsync(d_tab, h_tab, sizeof(h_tab), cudaMemcpyHostToDevice, st), "cpy tab");
+             SdsaCache none = c_a;
+@@ -620,6 +649,37 @@ void test_attend_and_q8_parity(cudaStream_t st) {
+             std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend_q8_1 row_kv multi-cache strided bit-exact (fmt=%d)", (int) fmt);
+             expect(b_tab == b_ref, rmsg);
+ 
++            SplitCache a(fmt, 128, n_keys), b(fmt, 128, n_keys);
++            kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, a.c, st);
++            kv_store(d_k2, d_v2, kSdsaHeadDim, d_all_pos, (int) n_keys, b.c, st);
++            const KvRows split_tab[] = {a.c.rows(), b.c.rows(), a.c.rows(), b.c.rows()};
++            ck(cudaMemcpyAsync(d_tab, split_tab, sizeof(split_tab), cudaMemcpyHostToDevice, st), "split row table");
++            ck(cudaMemsetAsync(d_q8_fused, 0, nb4, st), "clear split output");
++            sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, 4, kHeads, kTop, scale, a.c, n_keys, d_scr, d_q8_fused, st, d_tab);
++            ck(cudaStreamSynchronize(st), "split table");
++            expect(host(static_cast<const uint8_t*>(d_q8_fused), nb4) == b_ref, "mapped multi-slot q8 bits");
++
++            const size_t bytes = kv_row_bytes(fmt);
++            const auto packed = host(cache.kv, (size_t) n_keys * bytes);
++            const auto prefix = host(a.c.kv, (size_t) a.c.resident * a.c.cs);
++            bool same = true;
++            for (int i = 0; i < n_keys; ++i) {
++                const int j = i - a.c.resident;
++                const auto* p = j < 0 ? prefix.data() + i * a.c.cs : a.pages[j / kKvPage] + (j % kKvPage) * bytes;
++                if (std::memcmp(p, packed.data() + i * bytes, bytes)) same = false;
++            }
++            expect(same, "strided prefix and mapped K/V bytes");
++            for (bool stage : {false, true}) {
++                if (stage) a.c.staged = dev(std::vector<uint8_t>(packed.begin() + a.c.resident * bytes, packed.end()));
++                sdsa_attend(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, a.c, n_keys, d_scr, d_out, st);
++                sdsa_attend_rows(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, a.c, d_out_rows, st);
++                ck(cudaStreamSynchronize(st), "split attention");
++                const auto out = host(d_out, h16.size()), prompt = host(d_out_rows, hrows.size());
++                expect(std::memcmp(out.data(), h16.data(), h16.size() * sizeof(float)) == 0 &&
++                       std::memcmp(prompt.data(), hrows.data(), hrows.size() * sizeof(float)) == 0,
++                       stage ? "staged attention bits" : "mapped attention bits");
++            }
++
+             // Also test 4-byte-only stride fallback (not 16-byte aligned).
+             const int64_t cs4 = (int64_t) kv_row_bytes(fmt) + 4;
+             SdsaCache c_u4{};
+@@ -761,6 +821,11 @@ void run_microbenches(cudaStream_t st) {
+     bench("sdsa_attend_rows rows=128 nk=2048 fp8", 50, 128.0 * 2048.0 * kv_row_bytes(KvFmt::Fp8),
+           [&] { sdsa_attend_rows(d_q, ld_q, d_pos, d_sel, 128, kHeads, kTop, scale, cache, d_out, st); });
+ 
++    // Like the resident measurement above, this reuses the same selected keys (hot cache, logical bytes).
++    SplitCache split(KvFmt::Fp8, 8192, n_keys);
++    bench("mapped sdsa_attend_q8_1 rows=1 nk=2048 fp8", 100, 2048.0 * kv_row_bytes(KvFmt::Fp8),
++          [&] { sdsa_attend_q8_1(d_q, ld_q, d_pos, d_sel, 1, kHeads, kTop, scale, split.c, n_keys, d_att_scr, d_q8, st); });
++
+     cudaEventDestroy(ev0);
+     cudaEventDestroy(ev1);
+     for (void* p : {(void*) cache.kv, (void*) cache.idx, (void*) d_q, (void*) d_qf, (void*) d_qw, (void*) d_sc,
+diff --git a/src/models/mistral5/kernels/store_rows_parity.cpp b/src/models/mistral5/kernels/store_rows_parity.cpp
+index c37901e52..4ac8bcf6e 100644
+--- a/src/models/mistral5/kernels/store_rows_parity.cpp
++++ b/src/models/mistral5/kernels/store_rows_parity.cpp
+@@ -101,12 +101,13 @@ void test_store_rows(KvFmt fmt, bool strided) {
+         idx_prepare(d_iq + (size_t) r * ih * kIdxDim, d_kw + (size_t) r * ld_kw, ld_kw, d_kn, d_kb, 1e-6f, d_pos + r, 1, ih, hs, one,
+                     ref_qf + (size_t) r * ih * kIdxDim, ref_qw + (size_t) r * ih, nullptr);
+     }
+-    std::vector<const uint8_t*> tab_kv(R), tab_ix(R);
++    std::vector<KvRows> tab_kv(R);
++    std::vector<const uint8_t*> tab_ix(R);
+     for (int r = 0; r < R; ++r) {
+-        tab_kv[r] = got_kv + kv_off[r];
++        tab_kv[r] = KvRows{got_kv + kv_off[r], nullptr};
+         tab_ix[r] = got_ix + ix_off[r];
+     }
+-    const uint8_t* const* d_tkv = dev(tab_kv);
++    const KvRows* d_tkv = dev(tab_kv);
+     const uint8_t* const* d_tix = dev(tab_ix);
+     kv_store_rows(d_kv, d_kv + D, ld, d_pos, R, d_tkv, c, nullptr);
+     idx_prepare_rows(d_iq, d_kw, ld_kw, d_kn, d_kb, 1e-6f, d_pos, R, ih, hs, d_tix, c, got_qf, got_qw, nullptr);
+diff --git a/src/models/mistral5/mistral5.cmake b/src/models/mistral5/mistral5.cmake
+index fa9432fca..f6755d417 100644
+--- a/src/models/mistral5/mistral5.cmake
++++ b/src/models/mistral5/mistral5.cmake
+@@ -38,6 +38,10 @@ if(BUILD_TESTING)
+   target_link_libraries(mistral5_peer_exchange_parity PRIVATE mistral5_kernels ${_gpu_runtime_target})
+   basalt_gpu_test(NAME mistral5_peer_exchange_parity COMMAND mistral5_peer_exchange_parity)
+   set_tests_properties(mistral5_peer_exchange_parity PROPERTIES SKIP_RETURN_CODE 77)
++  add_executable(mistral5_cell_image_test src/models/mistral5/cell_image_test.cpp)
++  target_include_directories(mistral5_cell_image_test PRIVATE ${_gpu_include_directories})
++  target_link_libraries(mistral5_cell_image_test PRIVATE model_mistral5)
++  basalt_gpu_test(NAME mistral5_cell_image_test COMMAND mistral5_cell_image_test)
+   add_executable(mistral5_vision_test src/models/mistral5/vision_test.cpp)
+   target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)
+   basalt_cpu_test(NAME mistral5_vision_test COMMAND mistral5_vision_test)
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index 8907396bc..d751bd2ac 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -415,15 +415,19 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
+     slots_ = std::max(1, req.sessions);
+     batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
+-    // The KV pool's cap is every slot at the whole context's cells and state. The pages map as conversations grow:
+-    // --kv-pool N|full holds a floor from start, the pool growing above it. The start's placement reserves one
+-    // conversation's room, one slot's state and the shared scratch; the others map as they run, out of the expert
+-    // tier's slots when the card is short (Session::ensure). A frozen tier leaves every slot's state free.
++    if (req.kv_resident < 0) return fail("--kv-resident must be >= 0");
++    resident_ = req.kv_resident > 0 ? std::min(req.kv_resident, want) : want;
+     const int64_t full_tokens = (int64_t) slots_ * want;
+     const uint64_t cell_b = cell_bytes(g, kv_, mtp_);
+     const uint64_t state_b = state_bytes(g, mtp_);
+-    const uint64_t one_cells = cell_b * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
+-    const uint64_t max_cells = cell_b * (uint64_t) full_tokens + (uint64_t) slots_ * (4ull << 20);
++    const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
++    const uint64_t offload_one = (uint64_t) std::max<int64_t>(0, want - slots_ * resident_) * kv_bytes;
++    const uint64_t offload_full = (uint64_t) std::max<int64_t>(0, full_tokens - slots_ * resident_) * kv_bytes;
++    const uint64_t one_cells = cell_b * (uint64_t) want - offload_one + (uint64_t) slots_ * (4ull << 20);
++    const uint64_t max_cells = cell_b * (uint64_t) full_tokens - offload_full + (uint64_t) slots_ * (4ull << 20);
++    if (resident_ < want)
++        basalt::log::info("basalt mistral5", "KV streaming: first %lld positions on card, %.2f MiB per mapped page",
++                          (long long) resident_, (double) (kv_bytes * kKvPage) / 1048576.0);
+     kv_pool_.pool.set_budget(max_cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
+     const uint64_t need = one_cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen) +
+                           batch_bytes(g, batch_rows_, want) + kModuleRoom;
+@@ -443,7 +447,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+     if (need + (uint64_t) reserve.mib * kMiB > free_b)
+         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
+                                                             " MiB, " + std::to_string(free_b >> 20) +
+-                                                            " MiB available; lower --max-context or use --kv int8")};
++                                                            " MiB available; lower --max-context, use --kv int8 or set --kv-resident")};
+     core::KvFloorShape floor_shape;
+     floor_shape.plan.slots = slots_;
+     floor_shape.plan.context = want;
+@@ -459,8 +463,6 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+             lay.blob_bytes = el.blob_bytes;
+             floor_spec.layers.push_back(lay);
+         }
+-        // the floor's first conversation is the one `need` counts: once the floor is held the start still places the rest
+-        // of `need` and the tier's least, so the floor's room counts that conversation once
+         core::ExpertTier::Reserve floor_res;
+         floor_res.copies = need - conv(want);
+         floor_shape.after = core::ExpertTier::least_free(floor_spec, floor_res);
+@@ -471,7 +473,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+     uint64_t tier_need = need;
+     const int64_t kv_cap = env_i64_or("BASALT_M5_STARTUP_KV_CAP", 0);
+     if (kv_cap > 0 && kv_cap < want && req.kv_floor == 0) {
+-        const uint64_t start_cells = cell_b * (uint64_t) kv_cap + (uint64_t) slots_ * (4ull << 20);
++        const uint64_t start_cells = std::min<uint64_t>(one_cells, cell_b * (uint64_t) kv_cap + (uint64_t) slots_ * (4ull << 20));
+         tier_need = start_cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen) +
+                     batch_bytes(g, batch_rows_, want) + kModuleRoom;
+         basalt::log::info("basalt mistral5", "elastic startup KV cap: reserving %lld/%lld tokens (%.0f vs %.0f MiB) upfront for experts; full %lld ctx via VMM lend",
+diff --git a/src/models/mistral5/model.hpp b/src/models/mistral5/model.hpp
+index e77f3d67c..81133a707 100644
+--- a/src/models/mistral5/model.hpp
++++ b/src/models/mistral5/model.hpp
+@@ -112,6 +112,8 @@ public:
+     void draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream);
+     const float* readout() const { return readout_; }
+     const float* output_norm() const { return output_norm_; }
++    int64_t resident() const { return resident_; }
++    uint64_t tail_bytes() const { return (uint64_t) (ctx_ - resident_) * kv_row_bytes(kv_); }
+     KvFmt kv_fmt() const { return kv_; }
+     int device() const { return device_; }
+     const model::LoadRequest& flags() const { return flags_; }
+@@ -178,6 +180,7 @@ private:
+     std::mutex dctx_mu_;
+     float *readout_ = nullptr, *output_norm_ = nullptr;
+     uint64_t weight_bytes_ = 0;
++    int64_t resident_ = 0;
+     KvFmt kv_ = KvFmt::Fp8;
+     int device_ = 0, fd_ = -1;
+     int64_t ctx_ = kDefaultContext;
+diff --git a/src/models/mistral5/prompt.cpp b/src/models/mistral5/prompt.cpp
+index 9a26aed37..20edfe1ed 100644
+--- a/src/models/mistral5/prompt.cpp
++++ b/src/models/mistral5/prompt.cpp
+@@ -147,6 +147,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
+     Work w;
+     uint64_t sum = 0;
+     work_layout(w, g, rows, m_.context(), nullptr, &sum);
++    sum += m_.tail_bytes();
+     sum += mx::act_bytes(R, wide);
+     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
+     sum += mx::act_bytes(R, LT);
+@@ -161,6 +162,7 @@ cudaError_t PromptPath::alloc_all() {
+     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
+     bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
+     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
++    if (m_.tail_bytes()) w_->kv_stage = (uint8_t*) a(m_.tail_bytes());
+     xq_ = a(mx::act_bytes(R, wide));
+     bounds1_ = (int32_t*) a(8);
+     blk1_ = (int32_t*) a(8);
+diff --git a/src/models/mistral5/session.cpp b/src/models/mistral5/session.cpp
+index 2958f17c2..fea00824d 100644
+--- a/src/models/mistral5/session.cpp
++++ b/src/models/mistral5/session.cpp
+@@ -198,8 +198,8 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
+ // The batch's row tables: each sparse attention layer's (and the MTP block's) cache of every row.
+ template <class A>
+ void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
+-    b.row_kv = (const uint8_t**) a((size_t) 2 * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));   // and row_ik after it
+-    b.row_ik = b.row_kv + (size_t) (g.sdsa_layers() + 1) * kBatchCap;
++    b.row_kv = (KvRows*) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
++    b.row_ik = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+     b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
+     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
+@@ -235,6 +235,7 @@ BatchScratch::~BatchScratch() {
+     if (io_h) cudaFreeHost(io_h);
+     if (dr.io_h) cudaFreeHost(dr.io_h);
+     if (row_kv_h) cudaFreeHost(row_kv_h);
++    if (row_ik_h) cudaFreeHost(row_ik_h);
+     if (gseg_h) cudaFreeHost(gseg_h);
+     if (picks_h) cudaFreeHost(picks_h);
+ }
+@@ -273,12 +274,18 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
+         err = "cannot pin the batch's segment tables";
+         return false;
+     }
+-    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * 2 * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
++    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows), cudaHostAllocDefault) !=
+         cudaSuccess) {
+         b.row_kv_h = nullptr;
+         err = "cannot pin the batch's row tables";
+         return false;
+     }
++    if (cudaHostAlloc((void**) &b.row_ik_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
++        cudaSuccess) {
++        b.row_ik_h = nullptr;
++        err = "cannot pin the batch's idx row tables";
++        return false;
++    }
+     if (cudaHostAlloc((void**) &b.picks_h, (size_t) kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+         b.picks_h = nullptr;
+         err = "cannot pin the batch's picks";
+@@ -315,6 +322,7 @@ bool Mistral5Model::shared_init(std::string& err) {
+ Session::~Session() {
+     if (stream_) cudaStreamSynchronize(stream_);
+     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
++    trim_tail(0);
+     for (cudaEvent_t& e : stage_ev_)
+         if (e) cudaEventDestroy(e);
+     graphs_.clear();
+@@ -325,6 +333,47 @@ Session::~Session() {
+ 
+ void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
+ 
++// Keep the resident layout intact. With a split, only the index range grows past the prefix.
++bool Session::init_cells(bool mtp, std::string& err) {
++    const auto sizes = cell_sizes(g_, m_.kv_fmt(), mtp);
++    const size_t layers = sizes.size() / 2;
++    caches_.resize((size_t) g_.sdsa_layers());
++    std::vector<void*> at;
++    if (m_.resident() == m_.context()) {
++        cs_ = pk_.add_cells(sizes, m_.context(), at, err);
++        if (!cs_) return false;
++        cells_ = (uint8_t*) at.front();
++        for (size_t i = 0; i < caches_.size(); ++i)
++            caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
++        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
++        return true;
++    }
++    std::vector<void*> idx;
++    const int64_t index_cs = pk_.add_cells(std::vector<uint64_t>(layers, kIdxRowBytes), m_.context(), idx, err);
++    if (!index_cs) return false;
++    std::vector<uint64_t> kv;
++    for (size_t i = 0; i < layers; ++i) kv.push_back(sizes[2 * i]);
++    const int64_t kv_cs = pk_.add_cells(kv, m_.resident(), at, err);
++    if (!kv_cs) return false;
++    cells_ = (uint8_t*) idx.front();
++    cs_ = index_cs + kv_cs;
++    page_bytes_ = (size_t) kv_cs * kKvPage;
++    const size_t pages = pages_for(m_.context());
++    bool ok = true;
++    auto** table = (uint8_t**) alloc(layers * pages * sizeof(uint8_t*), ok);
++    if (!ok) {
++        err = "cannot allocate the mapped KV page table";
++        return false;
++    }
++    for (size_t i = 0; i < layers; ++i) {
++        const bool draft = i == caches_.size();
++        auto& c = draft ? mtp_cache_ : caches_[i];
++        c = SdsaCache{(uint8_t*) at[i], (uint8_t*) idx[i], draft ? KvFmt::Bf16 : m_.kv_fmt(), kv_cs,
++                      index_cs, (int) m_.resident(), table + i * pages};
++    }
++    return true;
++}
++
+ bool Session::init(std::string& err) {
+     stream_ = m_.stream();   // every session's: a slot's work never runs beside another's on the shared buffers
+     side_ = m_.side(), fork_ev_ = m_.fork_ev(), join_ev_ = m_.join_ev();
+@@ -334,16 +383,8 @@ bool Session::init(std::string& err) {
+             return false;
+         }
+     w_ = m_.batch().solo;
+-    // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
+     const bool mtp = m_.mtp() != nullptr;
+-    std::vector<void*> at;
+-    cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err);
+-    if (cs_ == 0) return false;
+-    cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
+-    caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
+-    for (size_t i = 0; i < caches_.size(); ++i)
+-        caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
+-    if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
++    if (!init_cells(mtp, err)) return false;
+     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
+     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp), err);
+     if (!fixed) return false;
+diff --git a/src/models/mistral5/session_batch.cpp b/src/models/mistral5/session_batch.cpp
+index cb427df66..ed1d45a05 100644
+--- a/src/models/mistral5/session_batch.cpp
++++ b/src/models/mistral5/session_batch.cpp
+@@ -75,21 +75,21 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
+ void Session::stage_row_kv(int slot, bool mtp) {
+     BatchScratch& b = m_.batch();
+     const int L = g_.sdsa_layers() + 1;
+-    const uint8_t** h = b.row_kv_h + (size_t) slot * 2 * L * kBatchCap;
+-    const uint8_t** hi = h + (size_t) L * kBatchCap;   // the indexer keys' table after the keys'
++    KvRows* h = b.row_kv_h + (size_t) slot * L * kBatchCap;
++    const uint8_t** hi = b.row_ik_h + (size_t) slot * L * kBatchCap;
+     for (const Seg& sg : segs_)
+         for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
+             if (mtp) {
+-                h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
++                h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.rows();
+                 hi[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.idx;
+             } else
+                 for (int l = 0; l + 1 < L; ++l) {
+-                    h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].kv;
++                    h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].rows();
+                     hi[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].idx;
+                 }
+         }
+     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
+-    cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
++    cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(KvRows), cudaMemcpyHostToDevice, stream_);
+     cudaMemcpyAsync(b.row_ik + first, hi + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+     if (mtp) return;
+     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
+diff --git a/src/models/mistral5/session_forward.cpp b/src/models/mistral5/session_forward.cpp
+index 019737016..8525ae579 100644
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -15,6 +15,7 @@
+ #include "models/mistral5/prompt.hpp"
+ 
+ #include <cmath>
++#include <stdexcept>
+ #include <utility>
+ 
+ namespace basalt::models::mistral5 {
+@@ -207,7 +208,19 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
+     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
+     const bool use_q8 = !prompt_rows(rows);
+     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
+-    const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
++    const auto attend = [&](SdsaCache sc, int row0, int nrows, int64_t kb) {
++        // Each chunk of a block-by-block prompt sees only its own past, including its stores on this stream.
++        const int64_t tail = w.prompt_end - sc.resident;
++        if (!use_q8 && state >= 0 && sc.pages && w.kv_stage && tail > 0 && tail <= (int64_t) nrows * g_.top_k) {
++            const size_t rb = kv_row_bytes(sc.fmt);
++            for (int64_t i = 0; i < tail; i += kKvPage) {
++                const auto* src = mapped_.at((size_t) i / kKvPage) + layer_offset(state);
++                const size_t bytes = (size_t) std::min<int64_t>(tail - i, kKvPage) * rb;
++                if (cudaMemcpyAsync(w.kv_stage + i * rb, src, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
++                    throw std::runtime_error("cannot stage the mapped KV rows");
++            }
++            sc.staged = w.kv_stage;
++        }
+         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
+         for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
+             const int n = std::min(pass, row0 + nrows - r0);
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index be6aa27b4..b39f49b97 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -34,8 +34,12 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
+ /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
+ constexpr int kGridRows = 16384;
+ 
++struct CellImage;
++
+ /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
+ struct Work {
++    uint8_t* kv_stage = nullptr;   // one sparse layer's mapped rows during prompt processing
++    int64_t prompt_end = 0;
+     int R = 0;
+     float *streams = nullptr;                                   // [R][kStreams][E]
+     float *xa = nullptr, *xr = nullptr, *xf = nullptr;          // the mixer's, the routed experts' and the shared expert's input
+@@ -101,9 +105,10 @@ struct BatchScratch {
+         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
+     } dr;
+     cudaEvent_t stage_ev[kStage] = {};
+-    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
+-    const uint8_t** row_ik = nullptr;     // device [same][kBatchCap]: each row's indexer keys' cache (right after row_kv's)
+-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][2][...]: the staging of both tables
++    KvRows* row_kv = nullptr;             // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
++    const uint8_t** row_ik = nullptr;     // device [same][kBatchCap]: each row's indexer keys' cache
++    KvRows* row_kv_h = nullptr;           // pinned [kStage][...]: row_kv staging
++    const uint8_t** row_ik_h = nullptr;   // pinned [kStage][...]: row_ik staging
+     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
+     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
+     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
+@@ -270,8 +275,17 @@ private:
+     Work w_;                                  // a window's (the shared BatchScratch::solo)
+     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
+     int64_t backed_ = 0;                      // the positions backed
++    // Index rows always stay on the card. Mapped pages hold the layers' packed K/V rows side by side.
++    std::vector<uint8_t*> mapped_;
++    size_t page_bytes_ = 0;
++    bool init_cells(bool mtp, std::string& err);
++    bool grow_tail(int64_t positions, std::string& err);
++    void trim_tail(int64_t positions);
++    size_t pages_for(int64_t positions) const;
++    size_t layer_offset(int layer) const;
++    CellImage cell_image() const;
+     int64_t cs_ = 0;                          // the cell stride
+-    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
++    uint8_t* cells_ = nullptr;                // base of interleaved cells, or the index range if split
+     std::vector<SdsaCache> caches_;           // [sparse attention layer]
+     SdsaCache mtp_cache_;
+     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
+diff --git a/src/models/mistral5/session_prompt.cpp b/src/models/mistral5/session_prompt.cpp
+index 78122d6a6..4a4b44ba8 100644
+--- a/src/models/mistral5/session_prompt.cpp
++++ b/src/models/mistral5/session_prompt.cpp
+@@ -52,6 +52,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
+             }
+         }
+         prompt_->start(stream_);
++        w.prompt_end = pos0 + rows;
+         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
+         bool stopped = false;
+         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
+@@ -68,6 +69,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
+             for (int s = 0; s < S; ++s) {
+                 prompt_->use(s);
+                 prompt_->hold(s + 1 < S);
++                w.prompt_end = at(s) + n_of(s);
+                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
+             }
+         }
+diff --git a/src/models/mistral5/session_state.cpp b/src/models/mistral5/session_state.cpp
+index 678cca1d3..1b253ae4e 100644
+--- a/src/models/mistral5/session_state.cpp
++++ b/src/models/mistral5/session_state.cpp
+@@ -1,6 +1,7 @@
+ // src/models/mistral5/session_state.cpp - a Mistral 5 session's memory from the model's KV pool (continuous.md): its cells
+-// (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
++// (one range, or separate index and prefix ranges) backed as the conversation grows, its state (one fixed region)
+ // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
++#include "models/mistral5/cell_image.hpp"
+ #include "models/mistral5/experts.hpp"
+ #include "models/mistral5/session_internal.hpp"
+ 
+@@ -11,12 +12,49 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstring>
+ #include <mutex>
+ 
+ namespace basalt::models::mistral5 {
+ 
+-namespace {
+-constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
++size_t Session::pages_for(int64_t positions) const {
++    const int64_t tail = positions - m_.resident();
++    return tail > 0 ? (size_t) ((tail + kKvPage - 1) / kKvPage) : 0;
++}
++
++// One allocation per page across all layers. The optional BF16 draft layer comes last.
++size_t Session::layer_offset(int layer) const {
++    return (size_t) layer * kKvPage * kv_row_bytes(m_.kv_fmt());
++}
++
++bool Session::grow_tail(int64_t positions, std::string& err) {
++    const size_t layers = caches_.size() + (mtp_cache_.pages ? 1 : 0);
++    while (mapped_.size() < pages_for(positions)) {
++        uint8_t *page = nullptr, *dev = nullptr;
++        cudaError_t e = cudaHostAlloc((void**) &page, page_bytes_, cudaHostAllocMapped);
++        if (e == cudaSuccess) {
++            mapped_.push_back(page);
++            std::memset(page, 0, page_bytes_);
++            e = cudaHostGetDevicePointer((void**) &dev, page, 0);
++        }
++        for (size_t i = 0; e == cudaSuccess && i < layers; ++i) {
++            auto& c = i == caches_.size() ? mtp_cache_ : caches_[i];
++            uint8_t* p = dev + layer_offset((int) i);
++            e = core::device_copy(c.pages + mapped_.size() - 1, &p, sizeof p, cudaMemcpyHostToDevice);
++        }
++        if (e != cudaSuccess) {
++            err = std::string("cannot map a KV page: ") + cudaGetErrorString(e);
++            return false;
++        }
++    }
++    return true;
++}
++
++void Session::trim_tail(int64_t positions) {
++    while (mapped_.size() > pages_for(positions)) {
++        cudaFreeHost(mapped_.back());
++        mapped_.pop_back();
++    }
+ }
+ 
+ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
+@@ -80,6 +118,13 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
+         tier->settle();   // the slots given up are unmapped once their experts' copies landed
+         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+     }
++    if (page_bytes_ && !grow_tail(positions, err)) {
++        cudaStreamSynchronize(stream_);
++        trim_tail(backed_);
++        pk_.trim(backed_, pool);
++        if (lent) take_back(err);
++        return false;
++    }
+     backed_ = positions;
+     return !lent || take_back(err);
+ }
+@@ -108,6 +153,7 @@ void Session::kv_trim(int64_t positions) {
+     const int64_t prev = backed_;
+     cudaStreamSynchronize(stream_);
+     pk_.trim(positions, m_.kv_pool());
++    trim_tail(positions);
+     backed_ = positions;
+     if (positions == 0) {
+         stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+@@ -123,6 +169,7 @@ std::string Session::kv_pool_line() const {
+     const core::KvPool& p = m_.kv_pool().pool;
+     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
+                   (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
++    if (page_bytes_) return std::string(line) + ", mapped KV " + std::to_string(mapped_.size() * page_bytes_ / 1048576) + " MiB";
+     return line;
+ }
+ 
+@@ -193,34 +240,26 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+     return {};
+ }
+ 
++CellImage Session::cell_image() const { return {cells_, cs_, caches_, mtp_cache_, mapped_}; }
++
+ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
+     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+-    kv.clear();
+-    core::ConversationKv k;
+-    k.format = kCellFormat;
+-    k.page_size = 1;
+-    k.cells = positions;
+-    k.head_dim = cs_;
+-    k.k.resize_for_overwrite((size_t) positions * (size_t) cs_);
+-    if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+-            return core::device_copy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+-        }))
++    const auto image = cell_image();
++    image.allocate(kv, positions);
++    if (!image.transfer(kv, positions))
+         return {model::Status::Error, "mistral5: reading the cells back failed"};
+-    kv.push_back(std::move(k));
+     return {};
+ }
+ 
+ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
+-    if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
+-        kv[0].k.size() < (size_t) positions * (size_t) cs_)
++    const auto image = cell_image();
++    if (!image.matches(kv, positions))
+         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
+     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+-    if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
+-            return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+-        }))
++    if (!image.transfer(kv, positions))
+         return {model::Status::Error, "mistral5: writing the cells back failed"};
+     return {};
+ }
+diff --git a/src/program/cli/flag_help.inc b/src/program/cli/flag_help.inc
+index 1ce1b68b8..edb409998 100644
+--- a/src/program/cli/flag_help.inc
++++ b/src/program/cli/flag_help.inc
+@@ -27,7 +27,9 @@
+ "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
+ "                       all of it in VRAM. A context of N cells or fewer is not streamed.\n"
+ "                       The dense stack: each attention layer keeps its first N cells in VRAM and\n"
+-"                       the rest in pinned RAM, read over the bus by every decoded token (no minimum)\n"
++"                       the rest in pinned RAM, read over the bus by every decoded token (no minimum).\n"
++"                       Sparse MQA: first N K/V rows and all index keys in VRAM. Decode reads\n"
++"                       only selected rows beyond N from pinned RAM (no minimum).\n"
+ "  --serve              stay resident and take requests on stdin (the server's mode)\n"
+ "  --exp NAME=VALUE[,...]  diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\n"
+ "                       logits on stderr; beside_loan=1 makes a prompt read beside decoding slots\n"

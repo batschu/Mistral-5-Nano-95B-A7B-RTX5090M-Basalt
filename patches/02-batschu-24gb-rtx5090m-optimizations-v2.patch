@@ -1,0 +1,398 @@
+diff --git a/data/flags.toml b/data/flags.toml
+index b80487c2b..76b4919d0 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -641,6 +641,9 @@ thinking-temperature.doc = {type = "number >= 0", default = "the model file's `s
+ min-free-vram-mib.flag = {type = "int", scope = "entry"}
+ min-free-vram-mib.help = "load an unloaded model only when this much VRAM is free, else answer 503"
+ min-free-vram-mib.doc = {type = "integer", default = "off", text = "Load an unloaded model only when this much VRAM is free; else 503."}
++before-load.flag = {value = "CMD", scope = "entry"}
++before-load.help = "shell command run before loading an unloaded model (e.g. drain asset worker)"
++before-load.doc = {type = "string", default = "off", text = "Shell command run before loading an unloaded model."}
+ reasoning-effort.flag = {type = "lower", choices = ["none", "low", "medium", "high", "xhigh", "max"], scope = "entry"}
+ reasoning-effort.help = "default reasoning effort for requests that name none (no effort, thinking switch or budget); unset, the model's template decides"
+ reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max`", default = "unset (the template's default)", text = "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."}
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index dd823760d..e2f7d9698 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -100,6 +100,7 @@
+     "penalty-last-n": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
+     "seed": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
+     "min-free-vram-mib": {"type": ["string", "number"], "description": "Load an unloaded model only when this much VRAM is free; else 503."},
++    "before-load": {"type": ["string", "number"], "description": "Shell command run before loading an unloaded model."},
+     "reasoning-effort": {"type": ["string", "number"], "description": "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."},
+     "reasoning-budget-tokens": {"type": ["string", "number"], "description": "Thinking budget for requests that name none. A request's own value wins."},
+     "reasoning-wrap-up": {"enum": ["model", "bare"], "description": "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."},
+diff --git a/docs/configuration/index.md b/docs/configuration/index.md
+index 4556f5138..8b2ce74d1 100644
+--- a/docs/configuration/index.md
++++ b/docs/configuration/index.md
+@@ -90,6 +90,7 @@ Command line `--name`; the Where column says which config block takes it.
+ | `max-queue` | server | integer | off | The most requests waiting for their model's turn; one more gets a 429 with `Retry-After`. [models](models.md#queue-limits) |
+ | `queue-timeout` | server | seconds | off | The longest a request waits for its model's turn; then it gets a 503 with `Retry-After`. [models](models.md#queue-limits) |
+ | `min-free-vram-mib` | entry or engine | integer | off | Load an unloaded model only when this much VRAM is free; else 503. |
++| `--before-load` | entry or engine | string | off | Shell command run before loading an unloaded model. |
+ | `grammar` | entry or engine | switch (`--no-grammar`) | on | Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400. |
+ | `script-filter` | entry or engine | `off`, `auto`, `ban-cjk`, `ban-latin` | off | Suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai, Arabic, Hebrew, Devanagari) in `--serve` without touching the unhit hot path (hits incur one masked redraw): `auto` applies a `-10` logit penalty on scripts absent from the system/last user turn with adaptive unlock; `ban-cjk` hard-bans (`-inf`) CJK/Hangul even on Chinese/Korean prompts; `ban-latin` keeps Latin inside code spans and fences. Overridable per request via `script_filter`. |
+ | `max-payload-mib` | server | MiB | `256` | Largest request body the server reads; a bigger one gets a 413. |
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index cb0d9031f..09fd343dc 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 4db7f3d3e6f9699a9dd1c9794d17776f815c23477191a3dd5580c66aa3bfd422
++// table sha256 81a3b69e2083756070c31aee21b7524f4ff85b67c8a1323c6c6e89b46aed5c42
+ // models sha256 ddf978cf5d9b0b167416fe91f83a875e193b79a6912acdb76b4f195db56ed846
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+diff --git a/serve/server.py b/serve/server.py
+index c43824318..09863728e 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -525,6 +525,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
+     svc.idle_unload_s = a.idle_unload or 0
+     svc.idle_sleep_s = a.idle_sleep or 0
+     svc.min_free_vram_mib = a.min_free_vram_mib or 0
++    svc.before_load = a.before_load or None
+     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
+     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
+     svc.answer_room = a.answer_room
+diff --git a/src/models/mistral5/experts.cpp b/src/models/mistral5/experts.cpp
+index 21ae3c57d..747e39806 100644
+--- a/src/models/mistral5/experts.cpp
++++ b/src/models/mistral5/experts.cpp
+@@ -4,7 +4,10 @@
+ #include "basalt/core/window_sync.hpp"
+ #include "basalt/kernels/cpu/native_expert.hpp"
+ #include "basalt/kernels/cpu/pool.hpp"
++#include "basalt/core/expert_cache.hpp"
+ #include "basalt/log.hpp"
++#include <cstdlib>
++#include <numeric>
+ #include "basalt/platform/compiler.hpp"
+ #include "basalt/platform/cpu.hpp"
+ #include "basalt/platform/memory.hpp"
+@@ -54,6 +57,14 @@ struct TierExperts::Impl {
+     int32_t* d_log = nullptr;
+     int32_t* h_log = nullptr;
+     int log_rows = 0;
++    std::vector<uint32_t> seen_at;
++    uint32_t seen_pass = 0;
++    bool track_stats = false;
++    std::string profile_save_path;
++    std::vector<uint64_t> expert_hits;
++    std::vector<uint64_t> layer_gpu_hits;
++    std::vector<uint64_t> layer_cpu_misses;
++    uint64_t miss_hist[17] = {};  // unique CPU misses per layer call (0..15, 16=16+)
+     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
+     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
+     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
+@@ -84,6 +95,49 @@ struct TierExperts::Impl {
+     std::string error;
+ 
+     ~Impl() {
++        if (track_stats && !layer_gpu_hits.empty()) {
++            uint64_t tot_h = 0, tot_m = 0;
++            std::string line;
++            for (int l = 0; l < learn_layers; ++l) {
++                tot_h += layer_gpu_hits[(size_t) l];
++                tot_m += layer_cpu_misses[(size_t) l];
++                const uint64_t s_cnt = layer_gpu_hits[(size_t) l] + layer_cpu_misses[(size_t) l];
++                char buf[48];
++                std::snprintf(buf, sizeof buf, "L%02d=%.1f%% ", l, s_cnt ? 100.0 * (double) layer_gpu_hits[(size_t) l] / (double) s_cnt : 100.0);
++                line += buf;
++            }
++            const uint64_t tot = tot_h + tot_m;
++            basalt::log::info("basalt mistral5", "PER_LAYER_HIT overall=%.2f%% (%llu/%llu) | %s",
++                              tot ? 100.0 * (double) tot_h / (double) tot : 100.0,
++                              (unsigned long long) tot_h, (unsigned long long) tot, line.c_str());
++            std::string hline;
++            for (int i = 0; i <= 16; ++i) {
++                char buf[32];
++                std::snprintf(buf, sizeof buf, "%d%s:%llu ", i, i == 16 ? "+" : "", (unsigned long long) miss_hist[i]);
++                hline += buf;
++            }
++            basalt::log::info("basalt mistral5", "UNIQUE_MISS_HIST_PER_LAYER_CALL %s", hline.c_str());
++        }
++        if (!profile_save_path.empty() && !expert_hits.empty()) {
++            std::vector<std::pair<int32_t, int32_t>> ranked;
++            ranked.reserve((size_t) n_layers * n_expert);
++            std::vector<int32_t> idx((size_t) n_expert);
++            for (int l = 0; l < n_layers; ++l) {
++                std::iota(idx.begin(), idx.end(), 0);
++                const size_t base = (size_t) l * n_expert;
++                std::stable_sort(idx.begin(), idx.end(), [&](int32_t a, int32_t b) {
++                    if (expert_hits[base + a] != expert_hits[base + b]) return expert_hits[base + a] > expert_hits[base + b];
++                    return on_card[base + a] > on_card[base + b];
++                });
++                for (int32_t e : idx) ranked.emplace_back(l, e);
++            }
++            std::string perr;
++            if (core::write_expert_profile(profile_save_path, n_layers, n_expert, ranked, perr))
++                basalt::log::info("basalt mistral5", "saved calibrated expert profile to %s (%d layers x %d experts)",
++                                  profile_save_path.c_str(), n_layers, n_expert);
++            else
++                basalt::log::warn("basalt mistral5", "failed to save expert profile: %s", perr.c_str());
++        }
+         if (server.joinable()) {
+             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
+             stop.store(true, std::memory_order_seq_cst);
+@@ -292,16 +346,37 @@ struct TierExperts::Impl {
+         }
+         const int n = log_rows * k;
+         tier->begin_token(log_rows);
++        if (seen_at.size() < (size_t) n_expert) seen_at.assign((size_t) n_expert, 0u);
+         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
+             const int32_t* ids = h_log + (size_t) l * log_stride(log_rows);
++            const size_t base = (size_t) l * n_expert;
+             int nu = 0;
++            int uniq_miss = 0;
++            if (++seen_pass == 0) {
++                std::fill(seen_at.begin(), seen_at.end(), 0u);
++                seen_pass = 1;
++            }
+             for (int i = 0; i < n; ++i) {
+                 const int32_t e = ids[i];
+                 if (e < 0) continue;
++                if (track_stats && e < n_expert) {
++                    ++expert_hits[base + e];
++                    if (on_card[base + e]) ++layer_gpu_hits[(size_t) l];
++                    else ++layer_cpu_misses[(size_t) l];
++                }
+                 bool seen = false;
+-                for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
+-                if (!seen) uniq[nu++] = e;
++                if (e < n_expert) {
++                    seen = seen_at[(size_t) e] == seen_pass;
++                    seen_at[(size_t) e] = seen_pass;
++                } else {
++                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
++                }
++                if (!seen) {
++                    uniq[nu++] = e;
++                    if (track_stats && e < n_expert && !on_card[base + e]) ++uniq_miss;
++                }
+             }
++            if (track_stats) ++miss_hist[uniq_miss < 16 ? uniq_miss : 16];
+             if (nu == 0) continue;
+             tier->stamps_of(l, uniq.data(), nu, before.data());
+             core::ExpertTier::Lookup lk;
+@@ -389,6 +464,16 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
+     }
+     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
+     p.off = true;
++    if (const char* ps = std::getenv("BASALT_M5_PROFILE_SAVE"); ps && *ps) {
++        p.profile_save_path = ps;
++        p.track_stats = true;
++    }
++    if (const char* ls = std::getenv("BASALT_M5_LAYER_STATS"); ls && *ls && std::atoi(ls) != 0) p.track_stats = true;
++    if (p.track_stats) {
++        p.expert_hits.assign(tab_n, 0);
++        p.layer_gpu_hits.assign((size_t) p.n_layers, 0);
++        p.layer_cpu_misses.assign((size_t) p.n_layers, 0);
++    }
+     if (p.off) {
+         p.server = std::thread([&p] { p.serve(); });
+         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index e2a9ea545..8907396bc 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -31,7 +31,9 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ #include <iterator>
++#include <sstream>
+ 
+ namespace basalt::models::mistral5 {
+ namespace {
+@@ -59,6 +61,19 @@ constexpr int kTypeF32 = 0;
+ constexpr int kTypeBF16 = 30;
+ constexpr int kTypeMxfp8 = 46;
+ 
++int env_int_or(const char* name, int fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::atoi(v);
++    return fallback;
++}
++int64_t env_i64_or(const char* name, int64_t fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::atoll(v);
++    return fallback;
++}
++float env_float_or(const char* name, float fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::strtof(v, nullptr);
++    return fallback;
++}
++
+ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+ 
+ }  // namespace
+@@ -453,10 +468,29 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+         if (!core::hold_kv_floor(kv_pool_, req.kv_floor, floor_shape, kv_pool_.pool.budget(), e, true)) return fail(e);
+     }
+     ctx_ = want;
+-    if (!open_tier(req, need, free_b, reads, err)) return fail(err);
++    uint64_t tier_need = need;
++    const int64_t kv_cap = env_i64_or("BASALT_M5_STARTUP_KV_CAP", 0);
++    if (kv_cap > 0 && kv_cap < want && req.kv_floor == 0) {
++        const uint64_t start_cells = cell_b * (uint64_t) kv_cap + (uint64_t) slots_ * (4ull << 20);
++        tier_need = start_cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen) +
++                    batch_bytes(g, batch_rows_, want) + kModuleRoom;
++        basalt::log::info("basalt mistral5", "elastic startup KV cap: reserving %lld/%lld tokens (%.0f vs %.0f MiB) upfront for experts; full %lld ctx via VMM lend",
++                          (long long) kv_cap, (long long) want, (double) start_cells / 1048576.0, (double) one_cells / 1048576.0, (long long) want);
++    }
++    if (!open_tier(req, tier_need, free_b, reads, err)) return fail(err);
+     uint64_t on_card = 0;
+     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
+     const int layers = (int) pack_.experts.size();
++    if (mtp_ && layers > g.n_moe) {
++        int mtp_res = 0, l0_res = 0, l15_res = 0;
++        for (int e = 0; e < g.n_expert; ++e) {
++            mtp_res += (tier_->locate(g.n_moe, e).dev != nullptr) ? 1 : 0;
++            l0_res += (tier_->locate(0, e).dev != nullptr) ? 1 : 0;
++            l15_res += (tier_->locate(15, e).dev != nullptr) ? 1 : 0;
++        }
++        basalt::log::info("basalt mistral5", "initial GPU residency: L0=%d/%d L15=%d/%d MTP(L%d)=%d/%d",
++                          l0_res, g.n_expert, l15_res, g.n_expert, g.n_moe, mtp_res, g.n_expert);
++    }
+     basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
+                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
+                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
+@@ -521,12 +555,25 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
+     s.pool_affinity = req.pool_affinity;
+     s.pool_affinity_given = req.pool_affinity_given;
+     s.expert_profile = req.expert_profile;
+-    s.admit_uses = kAdmitUses;
+-    s.claims_per_row = kClaimsPerRow;
+-    s.victim_half_life = kVictimHalfLife;
+-    s.admit_margin = kAdmitMargin;
+-    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
++    s.admit_uses = env_int_or("BASALT_M5_ADMIT_USES", kAdmitUses);
++    s.claims_per_row = env_int_or("BASALT_M5_CLAIMS_PER_ROW", kClaimsPerRow);
++    s.victim_half_life = env_int_or("BASALT_M5_HALF_LIFE", kVictimHalfLife);
++    s.admit_margin = env_int_or("BASALT_M5_ADMIT_MARGIN", kAdmitMargin);
++    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1) {
+         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
++        if (const char* lw_env = std::getenv("BASALT_M5_LAYER_WEIGHTS"); lw_env && *lw_env) {
++            std::vector<float> custom;
++            std::stringstream ss(lw_env);
++            std::string tok;
++            while (std::getline(ss, tok, ',')) custom.push_back(std::strtof(tok.c_str(), nullptr));
++            if ((int) custom.size() >= layers) s.layer_weights.assign(custom.begin(), custom.begin() + layers);
++        }
++        const float mtp_w = env_float_or("BASALT_M5_MTP_WEIGHT", 0.f);
++        if (mtp_w > 0.f && layers == (int) std::size(kLayerSlotWeights)) s.layer_weights[layers - 1] = mtp_w;
++        basalt::log::info("basalt mistral5", "tier tuning: admit_uses=%d half_life=%d margin=%d claims=%d mtp_weight=%.2f",
++                          s.admit_uses, s.victim_half_life, s.admit_margin, s.claims_per_row,
++                          s.layer_weights.empty() ? 0.f : s.layer_weights.back());
++    }
+     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
+         s.profile_layers = g.n_moe + 1;
+         s.profile_layer_lo = 0;
+diff --git a/src/models/mistral5/prompt.cpp b/src/models/mistral5/prompt.cpp
+index d1bfa2a3e..9a26aed37 100644
+--- a/src/models/mistral5/prompt.cpp
++++ b/src/models/mistral5/prompt.cpp
+@@ -18,6 +18,7 @@
+ #include <cublas_v2.h>
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ namespace basalt::models::mistral5 {
+ namespace bk = basalt::kernels;
+@@ -194,7 +195,13 @@ void PromptPath::free_all() {
+     hold_ = false;
+ }
+ 
+-int PromptPath::pass_limit() const { return kPassChunks; }
++int PromptPath::pass_limit() const {
++    static const int env_pass = [] {
++        const char* v = std::getenv("BASALT_M5_PROMPT_PASS");
++        return v && *v ? std::min((int) kMaxPass, std::max(1, std::atoi(v))) : 0;
++    }();
++    return env_pass > 0 ? env_pass : kPassChunks;
++}
+ 
+ void PromptPath::use(int s) {
+     w_->streams = pass_streams_[(size_t) s];
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index 3a87c7ba9..be6aa27b4 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -151,6 +151,10 @@ public:
+     uint64_t prompt_room_wanted(int64_t tokens) override;
+     void kv_trim(int64_t positions) override;
+     std::string kv_pool_line() const override;
++    std::vector<CardKv> kv_by_card() const override;
++    std::vector<CardKv> kv_unmapped_by_card() const override;
++    uint64_t kv_room_wanted(int64_t positions) override;
++    void kv_room_take() override;
+     size_t running_bytes() const override;
+     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
+     model::Result running_restored(int64_t pos, const uint8_t* head) override;
+diff --git a/src/models/mistral5/session_state.cpp b/src/models/mistral5/session_state.cpp
+index 60c7f5c55..678cca1d3 100644
+--- a/src/models/mistral5/session_state.cpp
++++ b/src/models/mistral5/session_state.cpp
+@@ -105,10 +105,17 @@ model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
+ void Session::kv_trim(int64_t positions) {
+     positions = std::max<int64_t>(positions, 0);
+     if (positions >= backed_) return;
++    const int64_t prev = backed_;
+     cudaStreamSynchronize(stream_);
+     pk_.trim(positions, m_.kv_pool());
+     backed_ = positions;
+-    if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
++    if (positions == 0) {
++        stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
++        if (prev > 32768 && m_.tier()) {
++            std::string err;
++            if (!take_back(err)) basalt::log::warn("basalt mistral5", "kv_trim reclaim: %s", err.c_str());
++        }
++    }
+ }
+ 
+ std::string Session::kv_pool_line() const {
+@@ -119,6 +126,38 @@ std::string Session::kv_pool_line() const {
+     return line;
+ }
+ 
++std::vector<Session::CardKv> Session::kv_by_card() const {
++    int dev = 0;
++    cudaGetDevice(&dev);
++    return {{dev, pk_.backing()}};
++}
++
++std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
++    std::vector<CardKv> out;
++    if (const uint64_t held = m_.kv_pool().reservoir.free_bytes(); held > 0) {
++        int dev = 0;
++        cudaGetDevice(&dev);
++        out.push_back({dev, held});
++    }
++    return out;
++}
++
++uint64_t Session::kv_room_wanted(int64_t) {
++    core::ExpertTier* const t = m_.tier();
++    if (!t) return 0;
++    size_t free_b = 0, total_b = 0;
++    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return 0;
++    return t->closed_wanted(free_b);
++}
++
++void Session::kv_room_take() {
++    core::ExpertTier* const t = m_.tier();
++    if (!t || t->closed_wanted(0) == 0) return;
++    std::string err;
++    if (!take_back(err)) basalt::log::warn("basalt mistral5", "kv_room_take: %s", err.c_str());
++    t->grow();
++}
++
+ // The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.
+ // It is the state at the conversation's settled position: a save first moves the kept state on by the last window's
+ // kept rows.

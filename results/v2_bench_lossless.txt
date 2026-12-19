@@ -1,0 +1,7 @@
+basalt-bench  build 0b31390e5c  power limit 175 W
+
+| test      | t/s | accept % | draft len |
+| --------- | --: | -------: | --------: |
+| tg conv   | 160 |     52.6 |      1.86 |
+| tg struct | 250 |     85.3 |      2.78 |
+| tg prose  | 154 |     50.1 |      1.65 |
