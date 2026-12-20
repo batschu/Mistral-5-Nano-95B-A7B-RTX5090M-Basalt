@@ -1,0 +1,49 @@
+# Basalt v0.10.0+ Custom v3 (c0322fb9c) — 3-Arm A/B Benchmark on Olares One (RTX 5090M 24 GB @ 175 W)
+# Date: 2026-12-20
+# Model: /srv/models/basalt/Mistral-5-Nano-Preview-MXFP4.basalt
+# Flags: --max-context 1048576 --kv int8 --max-running 8 --vram-reserve-mib 384 --pool-workers 21
+#        --conversation-cache-mib 16384 --expert-profile /opt/basalt-mistral5/data/mistral5-calibrated.profile
+# Env:   BASALT_M5_MTP_WEIGHT=3.15 BASALT_M5_STARTUP_KV_CAP=32768 BASALT_M5_ADMIT_USES=1
+#        BASALT_M5_HALF_LIFE=128 BASALT_M5_ADMIT_MARGIN=1 BASALT_M5_PROMPT_PASS=3
+# Bench: basalt-bench -p 16384 -t conv,struct,prose -r 1 --seed 42 (drop_caches before each arm)
+
+=== ARM 1: v2_prod (Basalt v0.9.0+ e2c1fa7a + v2 stack) ===
+| test      |  t/s | accept % | draft len |
+| --------- | ---: | -------: | --------: |
+| pp16384   | 6473 |        - |         - |
+| tg conv   |  160 |     50.0 |      1.92 |
+| tg struct |  247 |     84.9 |      2.80 |
+| tg prose  |  152 |     52.4 |      1.51 |
+
+Exact: conv=159.8 tok/s, struct=246.7 tok/s, prose=152.3 tok/s, pp16384=6473 t/s engine (6005 t/s wall)
+GPU experts: 187/512 per layer (16.88 GiB VRAM)
+
+=== ARM 2: v3_vhead_ON (Basalt v0.10.0+ 4b20ddcfc + 9 PRs incl. #3508 mx_vhead + #3529) [DEPLOYED DEFAULT] ===
+| test      |  t/s | accept % | draft len |
+| --------- | ---: | -------: | --------: |
+| pp16384   | 6799 |        - |         - |
+| tg conv   |  170 |     51.1 |      1.98 |
+| tg struct |  264 |     86.2 |      2.78 |
+| tg prose  |  160 |     48.6 |      1.67 |
+
+Exact: conv=170.2 tok/s (+6.5%), struct=263.9 tok/s (+7.0%), prose=159.9 tok/s (+5.0%), pp16384=6799 t/s engine (+5.0%, 6280 t/s wall)
+GPU experts: 184/512 per layer (16.61 GiB VRAM) + 240 MiB mx_vhead 2-bit proxy
+
+=== ARM 3: v3_vhead_OFF (Basalt v0.10.0+ 4b20ddcfc + BASALT_M5_NO_VHEAD=1) ===
+| test      |  t/s | accept % | draft len |
+| --------- | ---: | -------: | --------: |
+| pp16384   | 6799 |        - |         - |
+| tg conv   |  165 |     53.5 |      1.94 |
+| tg struct |  238 |     81.1 |      2.74 |
+| tg prose  |  157 |     52.3 |      1.63 |
+
+Exact: conv=165.2 tok/s, struct=237.9 tok/s, prose=156.5 tok/s, pp16384=6799 t/s engine (6286 t/s wall)
+
+=== UNIT & CUDA PARITY TESTS (sm_120, RTX 5090M 24 GB) ===
+- mistral5_vhead_policy_test: OK
+- mistral5_ring_test: OK (32768 visits, 113.349 us/visit)
+- mistral5_store_rows_parity: all passed (bitwise identical)
+- mx_vhead_parity 65536 5 3072: 0/9587712 level mismatches, 0 scale mismatches, missed=0 off=0 argmax=0 wbad=0 skip=0 graph=0
+    spread T=1: 300 us -> 115 us (x2.61 OK)
+    spread T=4: 299 us -> 138 us (x2.17 OK)
+- mistral5_kernels_parity: all passed

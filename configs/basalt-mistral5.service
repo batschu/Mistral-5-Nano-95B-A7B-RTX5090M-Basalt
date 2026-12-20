@@ -1,5 +1,5 @@
 [Unit]
-Description=Basalt v0.9.0+ Custom v2 (24 GB Tuned): Mistral 5 Nano 95B-A7B MXFP4 + Elastic 1M INT8 KV + MTP-512 + Dynamic Vision (:8080)
+Description=Basalt v0.10.0+ Custom v3 (24 GB Tuned + mx_vhead): Mistral 5 Nano 95B-A7B MXFP4 + Elastic 1M INT8 KV + MTP-512 + Dynamic Vision (:8080)
 After=network-online.target nvidia-persistenced.service nvidia-powerd.service olares-perfmode.service olares-cpu-perf.service
 Wants=network-online.target
 
