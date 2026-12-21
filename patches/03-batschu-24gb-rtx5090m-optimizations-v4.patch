@@ -1,0 +1,258 @@
+diff --git a/data/flags.toml b/data/flags.toml
+index 669524c9c..432075f41 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -649,6 +649,9 @@ thinking-temperature.doc = {type = "number >= 0", default = "the model file's `s
+ min-free-vram-mib.flag = {type = "int", scope = "entry"}
+ min-free-vram-mib.help = "load an unloaded model only when this much VRAM is free, else answer 503"
+ min-free-vram-mib.doc = {type = "integer", default = "off", text = "Load an unloaded model only when this much VRAM is free; else 503."}
++before-load.flag = {value = "CMD", scope = "entry"}
++before-load.help = "shell command run before loading an unloaded model (e.g. drain asset worker)"
++before-load.doc = {type = "string", default = "off", text = "Shell command run before loading an unloaded model."}
+ reasoning-effort.flag = {type = "lower", choices = ["none", "low", "medium", "high", "xhigh", "max"], scope = "entry"}
+ reasoning-effort.help = "default reasoning effort for requests that name none (no effort, thinking switch or budget); unset, the model's template decides"
+ reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max`", default = "unset (the template's default)", text = "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."}
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index db6ded13a..9e3370b52 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -100,6 +100,7 @@
+     "penalty-last-n": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
+     "seed": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
+     "min-free-vram-mib": {"type": ["string", "number"], "description": "Load an unloaded model only when this much VRAM is free; else 503."},
++    "before-load": {"type": ["string", "number"], "description": "Shell command run before loading an unloaded model."},
+     "reasoning-effort": {"type": ["string", "number"], "description": "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."},
+     "reasoning-budget-tokens": {"type": ["string", "number"], "description": "Thinking budget for requests that name none. A request's own value wins."},
+     "reasoning-wrap-up": {"enum": ["model", "bare"], "description": "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."},
+diff --git a/docs/configuration/index.md b/docs/configuration/index.md
+index 509f755a4..9e26aeec8 100644
+--- a/docs/configuration/index.md
++++ b/docs/configuration/index.md
+@@ -90,6 +90,7 @@ Command line `--name`; the Where column says which config block takes it.
+ | `max-queue` | server | integer | off | The most requests waiting for their model's turn; one more gets a 429 with `Retry-After`. [models](models.md#queue-limits) |
+ | `queue-timeout` | server | seconds | off | The longest a request waits for its model's turn; then it gets a 503 with `Retry-After`. [models](models.md#queue-limits) |
+ | `min-free-vram-mib` | entry or engine | integer | off | Load an unloaded model only when this much VRAM is free; else 503. |
++| `before-load` | entry or engine | string | off | Shell command run before loading an unloaded model. |
+ | `grammar` | entry or engine | switch (`--no-grammar`) | on | Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400. |
+ | `script-filter` | entry or engine | `off`, `auto`, `ban-cjk`, `ban-latin` | off | Suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai, Arabic, Hebrew, Devanagari) in `--serve` without touching the unhit hot path (hits incur one masked redraw): `auto` applies a `-10` logit penalty on scripts absent from the system/last user turn with adaptive unlock; `ban-cjk` hard-bans (`-inf`) CJK/Hangul even on Chinese/Korean prompts; `ban-latin` keeps Latin inside code spans and fences. Overridable per request via `script_filter`. |
+ | `max-payload-mib` | server | MiB | `256` | Largest request body the server reads; a bigger one gets a 413. |
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index dcf607ae6..ddb367614 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 f34f3c81d44b85bc795983d4a0ebc1d7211c8e0e9b9f2e82be20d57d2aae900f
++// table sha256 54410016f43419cff2e845920499ad37f908b0400e6431668b366eeca7001c04
+ // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+diff --git a/serve/server.py b/serve/server.py
+index 9df78451f..85c5e710f 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -527,6 +527,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
+     svc.idle_unload_s = a.idle_unload or 0
+     svc.idle_sleep_s = a.idle_sleep or 0
+     svc.min_free_vram_mib = a.min_free_vram_mib or 0
++    svc.before_load = a.before_load or None
+     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
+     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
+     svc.answer_room = a.answer_room
+diff --git a/src/models/mistral5/experts.cpp b/src/models/mistral5/experts.cpp
+index 3dc4a15f1..a35101ad3 100644
+--- a/src/models/mistral5/experts.cpp
++++ b/src/models/mistral5/experts.cpp
+@@ -54,6 +54,8 @@ struct TierExperts::Impl {
+     int32_t* d_log = nullptr;
+     int32_t* h_log = nullptr;
+     int log_rows = 0;
++    std::vector<uint32_t> seen_at;
++    uint32_t seen_pass = 0;
+     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
+     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
+     int layers_per_event = 1;
+@@ -295,14 +297,24 @@ struct TierExperts::Impl {
+         }
+         const int n = log_rows * k;
+         tier->begin_token(log_rows);
++        if (seen_at.size() < (size_t) n_expert) seen_at.assign((size_t) n_expert, 0u);
+         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
+             const int32_t* ids = h_log + (size_t) l * log_stride(log_rows);
+             int nu = 0;
++            if (++seen_pass == 0) {
++                std::fill(seen_at.begin(), seen_at.end(), 0u);
++                seen_pass = 1;
++            }
+             for (int i = 0; i < n; ++i) {
+                 const int32_t e = ids[i];
+                 if (e < 0) continue;
+                 bool seen = false;
+-                for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
++                if (e < n_expert) {
++                    seen = seen_at[(size_t) e] == seen_pass;
++                    seen_at[(size_t) e] = seen_pass;
++                } else {
++                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
++                }
+                 if (!seen) uniq[nu++] = e;
+             }
+             if (nu == 0) continue;
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index 87045c243..808aece49 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -36,7 +36,9 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ #include <iterator>
++#include <sstream>
+ 
+ namespace basalt::models::mistral5 {
+ namespace {
+@@ -64,6 +66,19 @@ constexpr int kTypeF32 = 0;
+ constexpr int kTypeBF16 = 30;
+ constexpr int kTypeMxfp8 = 46;
+ 
++int env_int_or(const char* name, int fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::atoi(v);
++    return fallback;
++}
++int64_t env_i64_or(const char* name, int64_t fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::atoll(v);
++    return fallback;
++}
++float env_float_or(const char* name, float fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::strtof(v, nullptr);
++    return fallback;
++}
++
+ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+ 
+ }  // namespace
+@@ -72,13 +87,20 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
+     Sizing z;
+     z.slots = std::max(1, req.sessions);
+     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
+-    if (z.slots == 1 && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
++    if ((z.slots == 1 || env_int_or("BASALT_M5_SOLO_VERIFY32", 0)) && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
+     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+     // Admission and the pool still count the whole context. A single card's automatic copies can use
+     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
+-    if (!req.kv_floor && context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
+-        !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
++    const int64_t env_kv_cap = env_i64_or("BASALT_M5_STARTUP_KV_CAP", 0);
++    if (!req.kv_floor && env_kv_cap > 0 && context > env_kv_cap && req.gpus.mode == program::GpuMode::One &&
++        req.expert_cache <= 0 && !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 &&
++        req.diag_tier_ram < 0) {
++        z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - env_kv_cap);
++    } else if (!req.kv_floor && context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One &&
++               req.expert_cache <= 0 && !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 &&
++               req.diag_tier_ram < 0) {
+         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
++    }
+     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
+     // The cap covers every slot at full context. Initial placement still reserves one conversation.
+     z.max_cells = z.cells + cell_bytes(g, kv, mtp) * (uint64_t) context * (uint64_t) (z.slots - 1);
+@@ -510,13 +532,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+         if (!core::hold_kv_floor(kv_pool_, req.kv_floor, floor_shape, sz.pool - sz.graphs, e)) return fail(e);
+     }
+     ctx_ = want;
++    if (sz.lendable > 0) {
++        basalt::log::info("basalt mistral5", "elastic startup KV lendable: %.0f MiB spare KV open for experts; full %lld ctx via VMM lend (verify_rows=%d)",
++                          (double) sz.lendable / 1048576.0, (long long) want, verify_rows_);
++    }
+     // Two-stage MXFP8 verify-head 2-bit proxy (allocated before open_tier only when at least 512 MiB remain for the
+-    // expert tier above need + reserve, so --max-context is never refused and tight cards are never starved).
+-    {
++    // expert tier above (need - lendable) + reserve, so --max-context is never refused and tight cards are never starved).
++    if (!env_int_or("BASALT_M5_NO_VHEAD", 0)) {
+         VheadProxyBudget vb;
+         vb.head_supported = basalt::kernels::mx_vhead_supported((int) E, (int) V, 1);
+         vb.free_bytes = free_b;
+-        vb.need_bytes = need;
++        vb.need_bytes = sz.need - sz.lendable;
+         vb.reserve_bytes = (uint64_t) reserve.mib * kMiB;
+         vb.tier_headroom_bytes = 512ull * kMiB;
+         vb.proxy_bytes = vb.head_supported ? basalt::kernels::mx_vproxy_bytes((int) E, V) : 0;
+@@ -600,18 +626,32 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
+     s.pool_affinity = req.pool_affinity;
+     s.pool_affinity_given = req.pool_affinity_given;
+     s.expert_profile = req.expert_profile;
+-    s.admit_uses = kAdmitUses;
+-    s.claims_per_row = kClaimsPerRow;
+-    s.victim_half_life = kVictimHalfLife;
+-    s.admit_margin = kAdmitMargin;
+-    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
++    s.admit_uses = env_int_or("BASALT_M5_ADMIT_USES", kAdmitUses);
++    s.claims_per_row = env_int_or("BASALT_M5_CLAIMS_PER_ROW", kClaimsPerRow);
++    s.victim_half_life = env_int_or("BASALT_M5_HALF_LIFE", kVictimHalfLife);
++    s.admit_margin = env_int_or("BASALT_M5_ADMIT_MARGIN", kAdmitMargin);
++    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1) {
+         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
++        if (const char* lw_env = std::getenv("BASALT_M5_LAYER_WEIGHTS"); lw_env && *lw_env) {
++            std::vector<float> custom;
++            std::stringstream ss(lw_env);
++            std::string tok;
++            while (std::getline(ss, tok, ',')) custom.push_back(std::strtof(tok.c_str(), nullptr));
++            if ((int) custom.size() >= layers) s.layer_weights.assign(custom.begin(), custom.begin() + layers);
++        }
++        const float mtp_w = env_float_or("BASALT_M5_MTP_WEIGHT", 0.f);
++        if (mtp_w > 0.f && layers == (int) std::size(kLayerSlotWeights)) s.layer_weights[layers - 1] = mtp_w;
++        basalt::log::info("basalt mistral5", "tier tuning: admit_uses=%d half_life=%d margin=%d claims=%d mtp_weight=%.2f sparse_down=%d",
++                          s.admit_uses, s.victim_half_life, s.admit_margin, s.claims_per_row,
++                          s.layer_weights.empty() ? 0.f : s.layer_weights.back(),
++                          env_int_or("BASALT_M5_NO_SPARSE_DOWN", 0) ? 0 : 1);
++    }
+     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
+         s.profile_layers = g.n_moe + 1;
+         s.profile_layer_lo = 0;
+     }
+     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
+-    s.sparse_down = true;
++    s.sparse_down = !env_int_or("BASALT_M5_NO_SPARSE_DOWN", 0);
+     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
+                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+         cudaGetLastError();
+diff --git a/src/models/mistral5/prompt.cpp b/src/models/mistral5/prompt.cpp
+index 35d41fb1d..2b83a3918 100644
+--- a/src/models/mistral5/prompt.cpp
++++ b/src/models/mistral5/prompt.cpp
+@@ -19,6 +19,7 @@
+ #include <cublas_v2.h>
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ namespace basalt::models::mistral5 {
+ namespace bk = basalt::kernels;
+@@ -233,7 +234,13 @@ void PromptPath::free_all() {
+     hold_ = false;
+ }
+ 
+-int PromptPath::pass_limit() const { return kPassChunks; }
++int PromptPath::pass_limit() const {
++    static const int env_pass = [] {
++        const char* v = std::getenv("BASALT_M5_PROMPT_PASS");
++        return v && *v ? std::min((int) kMaxPass, std::max(1, std::atoi(v))) : 0;
++    }();
++    return env_pass > 0 ? env_pass : kPassChunks;
++}
+ 
+ void PromptPath::use(int s) {
+     w_->streams = pass_streams_[(size_t) s];
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index a5d8fdaaa..0086ab949 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -144,7 +144,7 @@ public:
+     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+     int max_verify_window() const override { return w_.R; }
+     int max_lookup_window() const override {
+-        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
++        return w_.R == kSoloRows && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+     }
+     int window_limit(int64_t pos) const override {
+         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.

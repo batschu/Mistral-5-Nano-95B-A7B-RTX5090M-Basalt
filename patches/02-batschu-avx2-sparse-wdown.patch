@@ -1,0 +1,314 @@
+diff --git a/include/basalt/kernels/cpu/mxfp4_avx2.hpp b/include/basalt/kernels/cpu/mxfp4_avx2.hpp
+index dc6a24b66..3e4d7a671 100644
+--- a/include/basalt/kernels/cpu/mxfp4_avx2.hpp
++++ b/include/basalt/kernels/cpu/mxfp4_avx2.hpp
+@@ -32,6 +32,11 @@ void mxfp4_256_down_rows_base(const uint8_t* w, size_t row_bytes, int n, const v
+ void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                               float* const* out, int r0, int r1);
+ 
++/// out[t][r] = w_colmajor_r . ff[t] for rows [r0, r1) (64-row aligned) over the column-major MXFP4 layout
++/// (mxfp4_permute_down_colmajor), reading only columns where some token's ff[t][c] != 0. AVX2+FMA.
++void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
++                                float* const* out, int r0, int r1);
++
+ #else
+ 
+ inline bool mxfp4_256_fits(int, int) noexcept { return false; }
+@@ -44,6 +49,7 @@ inline void mxfp4_256_gu_rows_vnni(const uint8_t*, size_t, size_t, int, const Sw
+                                    float* const*, int, int) {}
+ inline void mxfp4_256_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+ inline void mxfp4_256_down_rows_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
++inline void mxfp4_256_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {}
+ 
+ #endif
+ 
+diff --git a/src/core/expert_tier_ram.cpp b/src/core/expert_tier_ram.cpp
+index 1b8ac5157..6401ee22a 100644
+--- a/src/core/expert_tier_ram.cpp
++++ b/src/core/expert_tier_ram.cpp
+@@ -207,7 +207,7 @@ bool ExpertTier::attach(std::string& err) {
+ // prompt staging share one layout with no per-transfer unpermute.
+ void ExpertTier::init_sparse_down() {
+     namespace kc = kernels::cpu;
+-    if (!s_.sparse_down || !kc::cpu_avx512_ok() || n_layers_ <= 0) return;
++    if (!s_.sparse_down || !(kc::cpu_avx512_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
+     if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
+     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
+     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
+diff --git a/src/kernels/cpu/mxfp4_avx2.cpp b/src/kernels/cpu/mxfp4_avx2.cpp
+index c1e66379a..fb14d8e5a 100644
+--- a/src/kernels/cpu/mxfp4_avx2.cpp
++++ b/src/kernels/cpu/mxfp4_avx2.cpp
+@@ -40,4 +40,152 @@ void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void*
+     else mxfp4_256_down_rows_base(w, row_bytes, n, act, nt, out, r0, r1);
+ }
+ 
++
++namespace {
++
++constexpr int kSparseMaxN = 16384;
++constexpr int kSparseMaxGroups = kSparseMaxN / 32;
++constexpr int kSparseMaxT = 4;
++
++inline __m256 decode_e8m0_half_8(const uint8_t* p) {
++    const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) p));
++    const __m256i normal = _mm256_slli_epi32(_mm256_sub_epi32(e, _mm256_set1_epi32(1)), 23);
++    const __m256i is_sub = _mm256_cmpgt_epi32(_mm256_set1_epi32(2), e);
++    if (_mm256_testz_si256(is_sub, is_sub)) [[likely]] return _mm256_castsi256_ps(normal);
++    const __m256i sub = _mm256_sllv_epi32(_mm256_set1_epi32(0x00200000), e);
++    return _mm256_castsi256_ps(_mm256_blendv_epi8(normal, sub, is_sub));
++}
++
++template <int NT>
++void sparse_down_avx2_64(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out,
++                         int r0, int r1) {
++    const int n_groups = n_ff / 32;
++    const size_t group_bytes = (size_t) n_embd * 17u;
++    const size_t col_stride = (size_t) (n_embd >> 1);
++    const __m128i values128 = _mm_loadu_si128((const __m128i*) kvalues_mxfp4);
++    const __m128i m4b128 = _mm_set1_epi8(0x0f);
++    const __m256 z = _mm256_setzero_ps();
++
++    uint32_t masks[kSparseMaxGroups];
++    int active_cg[kSparseMaxGroups];
++    int n_active = 0;
++    for (int cg = 0; cg < n_groups; ++cg) {
++        uint32_t mask = 0;
++        for (int t = 0; t < NT; ++t) {
++            const float* fp = ff[t] + cg * 32;
++            const uint32_t m0 = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(fp + 0), z, _CMP_NEQ_UQ));
++            const uint32_t m1 = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(fp + 8), z, _CMP_NEQ_UQ));
++            const uint32_t m2 = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(fp + 16), z, _CMP_NEQ_UQ));
++            const uint32_t m3 = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(fp + 24), z, _CMP_NEQ_UQ));
++            mask |= m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
++        }
++        if (mask != 0) {
++            masks[n_active] = mask;
++            active_cg[n_active] = cg;
++            ++n_active;
++        }
++    }
++
++    constexpr int kPfAhead = 2;
++    for (int r_base = r0; r_base < r1; r_base += 64) {
++        const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
++        // Split each 64-row chunk into two 32-row halves (0..15 + 32..47, then 16..31 + 48..63)
++        // so accumulators stay resident in AVX2's 16 YMM registers without spilling.
++        for (int half = 0; half < 2; ++half) {
++            const size_t h_off = (size_t) half * 16u;
++            __m256 acc[NT][4];
++            for (int t = 0; t < NT; ++t)
++                for (int k = 0; k < 4; ++k) acc[t][k] = z;
++
++            const auto pf_group = [&](int idx) {
++                const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
++                _mm_prefetch((const char*) (pg + (size_t) r_base + h_off), _MM_HINT_T0);
++                const uint8_t* pcols = pg + (size_t) n_embd + ch_byte + h_off;
++                uint32_t pm = masks[idx];
++                while (pm) {
++                    const int pj = std::countr_zero(pm);
++                    pm &= pm - 1;
++                    _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
++                }
++            };
++            if (half == 0) {
++                const int prime = n_active < kPfAhead ? n_active : kPfAhead;
++                for (int pi = 0; pi < prime; ++pi) pf_group(pi);
++            }
++
++            for (int ai = 0; ai < n_active; ++ai) {
++                if (half == 0 && ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
++                const int cg = active_cg[ai];
++                uint32_t mask = masks[ai];
++
++                const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
++                const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte + h_off;
++                __m256 g[NT][4];
++                for (int t = 0; t < NT; ++t)
++                    for (int k = 0; k < 4; ++k) g[t][k] = z;
++
++                while (mask) {
++                    const int j = std::countr_zero(mask);
++                    mask &= mask - 1;
++                    const __m128i q = _mm_loadu_si128((const __m128i*) (cols + (size_t) j * col_stride));
++                    const __m128i w_lo = _mm_shuffle_epi8(values128, _mm_and_si128(q, m4b128));
++                    const __m128i w_hi = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q, 4), m4b128));
++
++                    const __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_lo));
++                    const __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_lo, 8)));
++                    const __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_hi));
++                    const __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_hi, 8)));
++
++                    const int col = cg * 32 + j;
++                    for (int t = 0; t < NT; ++t) {
++                        const __m256 a = _mm256_set1_ps(ff[t][col]);
++                        g[t][0] = _mm256_fmadd_ps(w0, a, g[t][0]);
++                        g[t][1] = _mm256_fmadd_ps(w1, a, g[t][1]);
++                        g[t][2] = _mm256_fmadd_ps(w2, a, g[t][2]);
++                        g[t][3] = _mm256_fmadd_ps(w3, a, g[t][3]);
++                    }
++                }
++
++                const uint8_t* sc = g_ptr + (size_t) r_base + h_off;
++                const __m256 s0 = decode_e8m0_half_8(sc + 0);
++                const __m256 s1 = decode_e8m0_half_8(sc + 8);
++                const __m256 s2 = decode_e8m0_half_8(sc + 32);
++                const __m256 s3 = decode_e8m0_half_8(sc + 40);
++                for (int t = 0; t < NT; ++t) {
++                    acc[t][0] = _mm256_fmadd_ps(g[t][0], s0, acc[t][0]);
++                    acc[t][1] = _mm256_fmadd_ps(g[t][1], s1, acc[t][1]);
++                    acc[t][2] = _mm256_fmadd_ps(g[t][2], s2, acc[t][2]);
++                    acc[t][3] = _mm256_fmadd_ps(g[t][3], s3, acc[t][3]);
++                }
++            }
++
++            for (int t = 0; t < NT; ++t) {
++                float* dst = out[t] + r_base + h_off;
++                _mm256_storeu_ps(dst + 0, acc[t][0]);
++                _mm256_storeu_ps(dst + 8, acc[t][1]);
++                _mm256_storeu_ps(dst + 32, acc[t][2]);
++                _mm256_storeu_ps(dst + 40, acc[t][3]);
++            }
++        }
++    }
++}
++
++}  // namespace
++
++void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
++                                float* const* out, int r0, int r1) {
++    if (nt <= 0 || r0 >= r1) return;
++    for (int t0 = 0; t0 < nt; t0 += kSparseMaxT) {
++        const int k = nt - t0 < kSparseMaxT ? nt - t0 : kSparseMaxT;
++        const float* const* f = ff + t0;
++        float* const* o = out + t0;
++        switch (k) {
++            case 1: sparse_down_avx2_64<1>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
++            case 2: sparse_down_avx2_64<2>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
++            case 3: sparse_down_avx2_64<3>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
++            default: sparse_down_avx2_64<4>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
++        }
++    }
++}
++
+ }  // namespace basalt::kernels::cpu
+diff --git a/src/kernels/cpu/pool.cpp b/src/kernels/cpu/pool.cpp
+index a37f87fba..b29d578ea 100644
+--- a/src/kernels/cpu/pool.cpp
++++ b/src/kernels/cpu/pool.cpp
+@@ -6,6 +6,7 @@
+ #include "basalt/kernels/cpu/exl3_cpu.hpp"
+ #include "basalt/kernels/cpu/expert_layout.hpp"
+ #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
++#include "basalt/kernels/cpu/mxfp4_avx2.hpp"
+ #include "basalt/kernels/cpu/pool_balance.hpp"
+ #include "basalt/kernels/cpu/swiglu.hpp"
+ 
+@@ -678,7 +679,10 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
+     if (jf.sparse_down) {   // the FP32 h straight from the up step, skipping its zero columns
+         const float* ff[MAXT];
+         for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+-        mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
++        if (cpu_avx512_ok())
++            mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
++        else
++            mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+         return;
+     }
+     if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
+diff --git a/src/kernels/cpu/x86_absent.cpp b/src/kernels/cpu/x86_absent.cpp
+index 5765c5bfa..2698c4719 100644
+--- a/src/kernels/cpu/x86_absent.cpp
++++ b/src/kernels/cpu/x86_absent.cpp
+@@ -103,6 +103,9 @@ void mxfp4_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, f
+ void mxfp4_512_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {
+     absent("mxfp4_512_sparse_down_rows");
+ }
++void mxfp4_256_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {
++    absent("mxfp4_256_sparse_down_rows");
++}
+ 
+ void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+     absent("kq256_gu_rows");
+diff --git a/tests/kernels/cpu/mxfp4_cpu_rows_test.cpp b/tests/kernels/cpu/mxfp4_cpu_rows_test.cpp
+index e44c8aa58..ab29a5f84 100644
+--- a/tests/kernels/cpu/mxfp4_cpu_rows_test.cpp
++++ b/tests/kernels/cpu/mxfp4_cpu_rows_test.cpp
+@@ -355,8 +355,9 @@ int check_sparse_down(int H, int FF) {
+     if constexpr (basalt::platform::kArm64) {
+         return bad_sp;
+     } else {
+-    if (!cpu::cpu_avx512_ok()) return bad_sp;
+-    const auto* q = ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q8_0);
++    const bool use512 = cpu::cpu_avx512_ok();
++    if (!use512 && !cpu::cpu_avx2_ok()) return bad_sp;
++    const auto* q = use512 ? ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q8_0) : ggml_get_type_traits_cpu_avx2(GGML_TYPE_Q8_0);
+     const auto* dw = ggml_get_type_traits(GGML_TYPE_MXFP4);
+     std::normal_distribution<float> nd(0.f, 0.25f);
+     std::vector<float> wrow(FF);
+@@ -381,7 +382,8 @@ int check_sparse_down(int H, int FF) {
+         dn_out[t] = dn_got[t].data();
+         dn_dp[t] = dn_dense[t].data();
+     }
+-    cpu::mxfp4_512_down_rows(w_dn.data(), dn_row, FF, q8p, T, dn_dp, 0, H);
++    if (use512) cpu::mxfp4_512_down_rows(w_dn.data(), dn_row, FF, q8p, T, dn_dp, 0, H);
++    else cpu::mxfp4_256_down_rows(w_dn.data(), dn_row, FF, q8p, T, dn_dp, 0, H);
+     for (int r = 0; r < H; ++r) {
+         dw->to_float(w_dn.data() + dn_row * (size_t) r, wrow.data(), FF);
+         for (int t = 0; t < T; ++t) {
+@@ -393,13 +395,13 @@ int check_sparse_down(int H, int FF) {
+     for (int t = 0; t < T; ++t) {
+         const float* f1[1] = {ffp[t]};
+         float* o1[1] = {dn_single[t].data()};
+-        cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, f1, 1, o1, 0, H);
++        (cpu::cpu_avx512_ok() ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows)(w_perm.data(), H, FF, f1, 1, o1, 0, H);
+     }
+     double sp_abs = 0.0, sp_rel = 0.0, q8_abs = 0.0, q8_rel = 0.0;
+     size_t batch_bits = 0;
+     for (int nt : {1, 2, 3, 4, 6, 8}) {
+         for (int off = 0; off + nt <= T; off += std::max(1, T - nt)) {
+-            cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, ffp + off, nt, dn_out, 0, H);
++            (cpu::cpu_avx512_ok() ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows)(w_perm.data(), H, FF, ffp + off, nt, dn_out, 0, H);
+             for (int t = 0; t < nt; ++t)
+                 for (int r = 0; r < H; ++r) {
+                     const double v = dn_out[t][r], ref = dn_exp[t + off][r];
+@@ -414,9 +416,9 @@ int check_sparse_down(int H, int FF) {
+             if (nt == 3 && off == 0) {   // 64-row parts: the same bits as the whole rows
+                 std::vector<std::vector<float>> sl(3, std::vector<float>(H, -99.f));
+                 float* sp[3] = {sl[0].data(), sl[1].data(), sl[2].data()};
+-                cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, ffp, 3, sp, 0, 128);
+-                cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, ffp, 3, sp, 128, 320);
+-                cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, ffp, 3, sp, 320, H);
++                (cpu::cpu_avx512_ok() ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows)(w_perm.data(), H, FF, ffp, 3, sp, 0, 128);
++                (cpu::cpu_avx512_ok() ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows)(w_perm.data(), H, FF, ffp, 3, sp, 128, 320);
++                (cpu::cpu_avx512_ok() ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows)(w_perm.data(), H, FF, ffp, 3, sp, 320, H);
+                 for (int t = 0; t < 3; ++t)
+                     if (std::memcmp(sp[t], dn_out[t], (size_t) H * sizeof(float)) != 0) ++bad_sp;
+             }
+@@ -428,7 +430,7 @@ int check_sparse_down(int H, int FF) {
+         fn[FF / 2 + 1] = std::nanf("");
+         const float* f1[1] = {fn.data()};
+         float* o1[1] = {on.data()};
+-        cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, f1, 1, o1, 0, H);
++        (cpu::cpu_avx512_ok() ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows)(w_perm.data(), H, FF, f1, 1, o1, 0, H);
+         size_t nans = 0;
+         for (float v : on) nans += std::isnan(v);
+         if (nans == 0) ++bad_sp;
+@@ -491,7 +493,7 @@ void bench_sparse_down(int H, int FF, int threads) {
+                         if (mode == 0) {
+                             cpu::mxfp4_512_down_rows(dn_arena.data() + (size_t) e * dn_bytes, dn_row, FF, hp, nt, op, r0, r1);
+                         } else {
+-                            cpu::mxfp4_512_sparse_down_rows(dn_perm.data() + (size_t) e * dn_bytes, H, FF, fp, nt, op, r0, r1);
++                            (cpu::cpu_avx512_ok() ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows)(dn_perm.data() + (size_t) e * dn_bytes, H, FF, fp, nt, op, r0, r1);
+                         }
+                     }
+                 secs[tid] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+@@ -654,7 +656,7 @@ int main(int argc, char** argv) {
+     if constexpr (basalt::platform::kArm64) {
+         cpu::mxfp4_neon_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
+         cpu::mxfp4_neon_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
+-    } else if (cpu::cpu_avx512_ok()) {
++    } else if (cpu::cpu_avx512_ok() || cpu::cpu_avx2_ok()) {
+         cpu::mxfp4_512_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
+         cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
+     }
