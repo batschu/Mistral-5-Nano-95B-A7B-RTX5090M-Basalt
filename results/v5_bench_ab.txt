@@ -1,0 +1,41 @@
+# Mistral 5 Nano v5 Controlled Optimization Ladder & Hardware Audit (Dec 24, 2026)
+# Machine: Olares One (RTX 5090M 24 GB / 82 SMs @ 175 W, Core Ultra 9 275HX, 96 GB DDR5-5600)
+
+## 1. System / Driver / CUDA Hardware Bandwidth Delta (hw_bw_bench.cu)
+Before (Kernel 6.17 + NVIDIA 595.112.07 + CUDA 13.1):
+  GDDR7 D2D (2x copy): 523.18 GB/s
+  PCIe D2H (pinned 512M): 22.98 GB/s
+After (Kernel 7.0.0-56 + NVIDIA 620.73.04-open + CUDA 13.5.79 + intel_iommu=on iommu=pt [identity] + nvidia-perf.conf):
+  GDDR7 D2D (2x copy): 778.54 GB/s (+48.8%)
+  PCIe H2D (pinned 512M): 26.88 GB/s | PCIe H2D (2M expert): 25.16 GB/s
+  PCIe D2H (pinned 512M): 28.57 GB/s (+24.3%)
+
+## 2. Controlled 4-Way A/B Matrix (--max-running 1, --kv int8, --vram-reserve-mib 384, --pool-workers 21, mistral5-calibrated.profile)
+- Stock v0.11 (d931d9d49f, Driver 620 + CUDA 13.5):    conv 207.1 | struct 912.8 | prose 207.7 | pp16384 8244 | pp65536 8436
+- ARM 1 (12 PRs, sparse_down + #4487 ram_mapped=1):    conv 196.5 | struct 880.0 | prose 195.4 | pp16384 8801 (warm) | pp65536 8380
+- CONFIG A (12 PRs, sparse_down + ram_mapped=0):       conv 220.8 | struct 910.3 | prose 205.6 | pp16384 8240 | pp65536 8340  <-- WINNER
+- CONFIG B (AVX2-VNNI sectors + ram_mapped=0):         conv 211.8 | struct 864.0 | prose 204.5 | pp16384 8167 | pp65536 8314
+- CONFIG C (AVX2-VNNI sectors + ram_mapped=1):         conv 198.5 | struct 861.7 | prose 192.1 | pp16384 8136 | pp65536 8302
+
+## 3. Production 1M + Vision + --max-running 8 Progression (all --kv int8 --vram-reserve-mib 384 --pool-workers 21 --expert-profile)
+- ARM 3 (NO_PAIRED_DOWNS=1, v4 tier overrides):        conv 211.7 | struct 867.4 | prose 199.6 | pp16384 7835 | pp65536 8360
+- ARM 3 (pack_paired_downs unlocked, v4 overrides):    conv 212.9 | struct 852.2 | prose 204.6 | pp16384 8199 | pp65536 8312
+- ARM 4 (+ router_3072, compact, idx_panels, DecodeCopies):
+    v4 tier overrides (MTP=3.15 ADMIT=1 HL=128 M=1):   conv 201.0 | struct 845.2 | prose 208.6 | pp16384 8087 | pp65536 8302
+    upstream v0.11 defaults (MTP=1.9 ADMIT=2 HL=256):  conv 210.3 | struct 927.4 | prose 207.8 | pp16384 8587 | pp65536 8371
+
+## 4. Controlled 3-Rep A/B: Blackwell SM120 L2::evict_first (--seed 42, 1M + Vision + --max-running 8)
+- v5-arm4 (no L2::evict_first):                        conv 208 +- 1 | struct 895 +- 11 | prose 201 +- 5 | pp16384 8507 +- 198 | pp65536 8308 +- 11
+- v5-final (WITH L2::evict_first on W_up & W_down):    conv 212 +- 2 | struct 893 +- 10 (peak 959.5) | prose 207 +- 4 | pp16384 8459 +- 208 (warm 8693) | pp65536 8319 +- 27
+  Delta: +4.0 tok/s conv (+1.9%), +6.0 tok/s prose (+3.0%), +11 tok/s pp65536, 0-bit diff in native_expert_parity --gateless.
+
+## 5. Opt-In NVML Clock Offset Bonus (Stock 0/0 remains default)
+- Stock (0 / 0):                                       GDDR7 D2D 777.51 GB/s | conv 212 +- 2 | struct 893 +- 10 | prose 207 +- 4
+- Opt-in (+150 MHz GPC / +1500 MHz MEM, 0 parity err): GDDR7 D2D 821.26 GB/s (+5.6%) | conv 222.4 | struct 901.7 | prose 208.5 | pp16384 8446
+- Opt-in (+200 MHz GPC / +2000 MHz MEM):               GDDR7 D2D 784.76 GB/s (GDDR7 ECC retry threshold crossed) | conv 220.2 | struct 911.6 | prose 203.6
+
+## 6. All 16 Single-GPU CPU & CUDA Parity Suites (sm_120, CUDA 13.5, Release): 16/16 PASS (0 failures)
+  mistral5_experts_learn_test, mistral5_kernels_parity, mistral5_kv_ensure_test, mistral5_memory_plan_test,
+  mistral5_pass_plan_test, mistral5_places_test, mistral5_residency_test, mistral5_sdsa_parity,
+  mistral5_vision_test, mmvq_mx_parity, moe_mxfp8_test, mx8_dense_test, mxfp4_cpu_rows_test,
+  mx_vhead_parity (masks + 82-SM 262144 3 3072: 3.03x), native_expert_parity --gateless, sampler_parity --split.

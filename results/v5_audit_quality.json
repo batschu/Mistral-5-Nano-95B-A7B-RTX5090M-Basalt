@@ -1,0 +1,124 @@
+{
+  "max_audit": {
+    "math_mod100": {
+      "pass": true,
+      "tps": 245.6,
+      "wall_s": 2.63,
+      "tokens": 645,
+      "ans_cjk": 0,
+      "think_cjk": 0,
+      "tail": "pmod{100}\\) and \\(2026=4\\cdot 506+2\\),\n\\[\n7^{2026}=(7^4)^{506}\\cdot 7^2\\equiv 1^{506}\\cdot 49\\equiv 49\\pmod{100}.\n\\]\n\n49"
+    },
+    "python_lis": {
+      "pass": true,
+      "tps": 231.1,
+      "wall_s": 10.99,
+      "tokens": 2540,
+      "test_out": "UNIT_TESTS_PASSED",
+      "ans_cjk": 0,
+      "think_cjk": 0
+    },
+    "logic_trap_de": {
+      "pass": true,
+      "tps": 203.9,
+      "wall_s": 6.63,
+      "tokens": 1351,
+      "ans_cjk": 0,
+      "think_cjk": 0
+    },
+    "mietrecht_de": {
+      "pass": true,
+      "tps": 249.1,
+      "wall_s": 20.58,
+      "tokens": 5127,
+      "ans_cjk": 0,
+      "think_cjk": 0
+    },
+    "tech_prose_de": {
+      "pass": true,
+      "tps": 219.4,
+      "wall_s": 22.97,
+      "tokens": 5040,
+      "ans_cjk": 0,
+      "think_cjk": 0
+    }
+  },
+  "german_everyday": {
+    "mietrecht_kurz": {
+      "tokens": 376,
+      "tps": 193.2,
+      "ans_chars": 338,
+      "think_chars": 1289,
+      "ans_cjk": 0,
+      "think_cjk": 0
+    },
+    "finanzamt_mail": {
+      "tokens": 222,
+      "tps": 182.6,
+      "ans_chars": 337,
+      "think_chars": 615,
+      "ans_cjk": 0,
+      "think_cjk": 0
+    },
+    "koch_rezept": {
+      "tokens": 561,
+      "tps": 187.8,
+      "ans_chars": 1002,
+      "think_chars": 936,
+      "ans_cjk": 0,
+      "think_cjk": 0
+    },
+    "glasfaser_dsl": {
+      "tokens": 506,
+      "tps": 178.0,
+      "ans_chars": 414,
+      "think_chars": 1727,
+      "ans_cjk": 0,
+      "think_cjk": 0
+    },
+    "redewendungen": {
+      "tokens": 1331,
+      "tps": 167.2,
+      "ans_chars": 1464,
+      "think_chars": 4141,
+      "ans_cjk": 0,
+      "think_cjk": 0
+    },
+    "logik_de": {
+      "tokens": 300,
+      "tps": 195.4,
+      "ans_chars": 431,
+      "think_chars": 633,
+      "ans_cjk": 0,
+      "think_cjk": 0
+    }
+  },
+  "tools": {
+    "call_pass": true,
+    "call_ms": 530.0,
+    "no_spurious_pass": true,
+    "calls_1": [
+      {
+        "id": "call_810ea0da8fb3470db3d5c7e9",
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"city\": \"Cologne\"}"
+        }
+      }
+    ],
+    "calls_2": []
+  },
+  "max_summary": {
+    "passed": 5,
+    "total": 5,
+    "avg_tps": 229.8,
+    "ans_cjk": 0,
+    "think_cjk": 0
+  },
+  "german_summary": {
+    "ans_leak_prompts": 0,
+    "think_leak_prompts": 0,
+    "total": 6
+  }
+}

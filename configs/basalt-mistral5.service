@@ -1,5 +1,5 @@
 [Unit]
-Description=Basalt v0.10.0+ Custom v4 (24 GB Tuned + #3827 SM120/AVX2 Sparse + #3508 mx_vhead + Solo32): Mistral 5 Nano 95B-A7B MXFP4 + Elastic 1M INT8 KV + MTP-512 + Dynamic Vision (:8080)
+Description=Basalt v0.11.0+ Custom v5 (24 GB Tuned + 12 PRs + 82-SM mx_vhead + --max-running 8 Unlocks + Blackwell L2::evict_first): Mistral 5 Nano 95B-A7B MXFP4 + Elastic 1M INT8 KV + Dynamic Vision (:8080)
 After=network-online.target nvidia-persistenced.service nvidia-powerd.service olares-perfmode.service olares-cpu-perf.service
 Wants=network-online.target
 
@@ -8,13 +8,8 @@ User=olares
 Group=olares
 LimitMEMLOCK=infinity
 LimitNOFILE=65536
-Environment="BASALT_M5_MTP_WEIGHT=3.15"
 Environment="BASALT_M5_STARTUP_KV_CAP=32768"
 Environment="BASALT_M5_SOLO_VERIFY32=1"
-Environment="BASALT_M5_ADMIT_USES=1"
-Environment="BASALT_M5_HALF_LIFE=128"
-Environment="BASALT_M5_ADMIT_MARGIN=1"
-Environment="BASALT_M5_PROMPT_PASS=3"
 ExecStartPre=+/bin/sh -c "sync; echo 3 > /proc/sys/vm/drop_caches"
 ExecStart=/opt/basalt-mistral5/bin/basalt serve /srv/models/basalt/Mistral-5-Nano-Preview-MXFP4.basalt \
   --python /opt/basalt-mistral5/.venv/bin/python \
