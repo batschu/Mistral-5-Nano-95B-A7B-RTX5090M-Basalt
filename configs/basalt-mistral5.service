@@ -1,5 +1,5 @@
 [Unit]
-Description=Basalt v0.11.0+ Custom v5 (24 GB Tuned + 12 PRs + 82-SM mx_vhead + --max-running 8 Unlocks + Blackwell L2::evict_first): Mistral 5 Nano 95B-A7B MXFP4 + Elastic 1M INT8 KV + Dynamic Vision (:8080)
+Description=Basalt v0.11.0+ Custom v6 Unified (8cf24e5 + 21 PRs + SM120 ld.global.cs.b32 + compact_draw n_drawn + ZE v2 + CPU kPfAhead=3): Mistral 5 Nano 95B-A7B MXFP4 + Elastic 1M INT8 KV + Dynamic Vision (:8080)
 After=network-online.target nvidia-persistenced.service nvidia-powerd.service olares-perfmode.service olares-cpu-perf.service
 Wants=network-online.target
 

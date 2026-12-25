@@ -1,0 +1,22 @@
+basalt-bench: starting /tmp/basalt-v6/bin/basalt (log: /tmp/basalt-bench-53178/engine.log)
+basalt-bench: loading 52.0 GiB
+basalt-bench: loading 51.5 / 52.0 GiB (99%)
+basalt-bench: loading weights 52.0 / 52.0 GiB done (14 s)
+basalt-bench: engine ready in 15 s
+  run 1 conv    203.1 tok/s, 1200 tokens
+  run 1 struct  883.4 tok/s, 7447 tokens
+  run 1 prose   202.7 tok/s, 1179 tokens
+  run 1 grammar 216.4 tok/s, 2048 tokens
+  run 1 pp16384 14856 tokens, 8499 t/s engine, 7204 t/s wall
+  run 1 pp65536 59331 tokens, 8398 t/s engine, 7970 t/s wall
+basalt-bench: warning: the power limit of GPU 0 changed during the run (174.895 W -> 175 W)
+basalt-bench  build 8c99033371  power limit 175 W
+
+| test       |  t/s | accept % | draft len |
+| ---------- | ---: | -------: | --------: |
+| pp16384    | 8499 |        - |         - |
+| pp65536    | 8398 |        - |         - |
+| tg conv    |  203 |     45.4 |      2.07 |
+| tg struct  |  883 |     97.1 |     17.18 |
+| tg prose   |  203 |     48.8 |      1.74 |
+| tg grammar |  216 |     53.2 |      1.99 |

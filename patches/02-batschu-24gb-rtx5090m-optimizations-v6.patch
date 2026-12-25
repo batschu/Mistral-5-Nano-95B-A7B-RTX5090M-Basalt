@@ -1,0 +1,2288 @@
+diff --git a/data/flags.toml b/data/flags.toml
+index 2fa86be..5bc558d 100644
+--- a/data/flags.toml
++++ b/data/flags.toml
+@@ -662,6 +662,8 @@ thinking-temperature.doc = {type = "number >= 0", default = "the model file's `s
+ min-free-vram-mib.flag = {type = "int", scope = "entry"}
+ min-free-vram-mib.help = "load an unloaded model only when this much VRAM is free, else answer 503"
+ min-free-vram-mib.doc = {type = "integer", default = "off", text = "Load an unloaded model only when this much VRAM is free; else 503."}
++before-load.flag = {value = "CMD", scope = "entry"}
++before-load.help = "shell command run before loading an unloaded model (e.g. drain asset worker)"
+ reasoning-effort.flag = {type = "lower", choices = ["none", "low", "medium", "high", "xhigh", "max"], scope = "entry"}
+ reasoning-effort.help = "default reasoning effort for requests that name none (no effort, thinking switch or budget); unset, the model's template decides"
+ reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max`", default = "unset (the template's default)", text = "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."}
+diff --git a/docs/configuration/basalt_config.schema.json b/docs/configuration/basalt_config.schema.json
+index 22cc5d9..165e311 100644
+--- a/docs/configuration/basalt_config.schema.json
++++ b/docs/configuration/basalt_config.schema.json
+@@ -132,6 +132,7 @@
+     "penalty-last-n": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
+     "seed": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
+     "min-free-vram-mib": {"type": ["string", "number"], "description": "Load an unloaded model only when this much VRAM is free; else 503."},
++    "before-load": {"type": ["string", "number"], "description": "shell command run before loading an unloaded model (e.g. drain asset worker)"},
+     "reasoning-effort": {"type": ["string", "number"], "description": "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."},
+     "terse": {"type": "boolean", "description": "Append the Qwen Sharp terse block to the prompt of a request that sets no `chat_template_kwargs.terse`; a request's own value wins. Qwen4 only. See [sampling](sampling.md)."},
+     "reasoning-budget-tokens": {"type": ["string", "number"], "description": "Thinking budget for requests that name none. A request's own value wins."},
+diff --git a/include/basalt/kernels/dense_ops.hpp b/include/basalt/kernels/dense_ops.hpp
+index eaff30f..2a75b8d 100644
+--- a/include/basalt/kernels/dense_ops.hpp
++++ b/include/basalt/kernels/dense_ops.hpp
+@@ -138,6 +138,10 @@ struct CandidateDraw {
+     int64_t pos0 = 0;
+     int32_t* q_ids = nullptr;
+     float* q_p = nullptr;
++    uint8_t ze_gumbel = 0;
++    int32_t top_k = 0;
++    float top_p = 1.0f;
++    float min_p = 0.0f;
+ };
+ /// A selector's shortlisted codebooks: pred and succ hold the listed tokens' rows only, token id's at row col_of[id]; a token
+ /// not listed (col_of -1) reads its row from pred_all / succ_all, the whole tables in memory the device reads (mapped host
+@@ -183,9 +187,20 @@ struct DraftTree {
+ /// `pairs` (device, candidate_path_pair_floats(max_depth, top), or null): scratch for every candidate pair's selector
+ /// dot, all computed at once; the tree is then built from them in a few microseconds instead of one block computing
+ /// each node's dots as it expands it. The same tree either way, bit for bit.
++/// Stanford Zero Entropy Speculation (arXiv:2612.25280) conditioning for candidate_tree().
++struct ZeTreeParams {
++    uint64_t seed = 0;
++    uint64_t pos = 0;
++    float temperature = 0.0f;
++    float beta = 1.0f;
++    float top_p = 1.0f;
++    float min_p = 0.0f;
++    int32_t top_k = 0;
++};
+ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
+-                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
++                    const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
++                    ZeTreeParams ze = {});
+ 
+ /// Compact accepted tree path rows (`path[k] -> k` for `k = 1..L-1`, `path[k] >= k`) in `dacc` and all GDN `rec_*` buffers
+ /// in a single kernel launch.
+diff --git a/include/basalt/kernels/mx_screen.hpp b/include/basalt/kernels/mx_screen.hpp
+index fb8f309..aee42e5 100644
+--- a/include/basalt/kernels/mx_screen.hpp
++++ b/include/basalt/kernels/mx_screen.hpp
+@@ -33,6 +33,8 @@ struct MxScreenDraw {
+     float min_p = 0.0f;
+     int64_t pos = 0;         ///< anchor position; step j draws on Philox(seed, pos + 1 + j, kPhiloxDraft)
+     uint64_t seed = 0;
++    uint8_t ze_gumbel = 0;   ///< 1: exact Gumbel-Max coupling via ze_gumbel(seed, pos + 1 + step, id)
++    float ze_alpha = 1.0f;   ///< draft Gumbel noise attenuation (target always uses exact 1.0)
+ };
+ 
+ /// out_id = the head's argmax over x_q8_1 (n_in values as q8_1 blocks), the lowest row on a tie; `map` (device, may be
+diff --git a/include/basalt/kernels/sampler.hpp b/include/basalt/kernels/sampler.hpp
+index 39c4e02..6a84904 100644
+--- a/include/basalt/kernels/sampler.hpp
++++ b/include/basalt/kernels/sampler.hpp
+@@ -70,6 +70,8 @@ struct SamplerParams {
+     // and `row_offsets` as before. Give both or neither; every other field is shared by the rows.
+     const uint64_t* row_seeds = nullptr;
+     const uint64_t* row_counters = nullptr;
++    uint8_t ze_gumbel = 0;                   // 1: exact Gumbel-Max sampling via ze_gumbel(seed, ze_pos + row_offset, id)
++    uint64_t ze_pos = 0;                     // base sequence position for ZE Gumbel-Max
+     bool greedy = false;
+     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
+     const uint32_t* allow_mask = nullptr;   // optional device bitmask [(n_vocab + 31) / 32]: bit (v & 31) of word (v >> 5) == 0 bans (-inf)
+diff --git a/include/basalt/model/flag_table.inc b/include/basalt/model/flag_table.inc
+index 5a79de5..2384a41 100644
+--- a/include/basalt/model/flag_table.inc
++++ b/include/basalt/model/flag_table.inc
+@@ -1,5 +1,5 @@
+ // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
+-// table sha256 a7dd19266f174409d8f7ffe284476ce145a693491940da6b4102f2978a3f55e4
++// table sha256 d382b5656d9f685200af62c3101e2b89a0874b8aa0d5096ca8fde66994c39d47
+ // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
+ //
+ // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
+diff --git a/serve/server.py b/serve/server.py
+index fe803dd..802dd6c 100644
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -478,6 +478,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
+     svc.idle_unload_s = a.idle_unload or 0
+     svc.idle_sleep_s = a.idle_sleep or 0
+     svc.min_free_vram_mib = a.min_free_vram_mib or 0
++    svc.before_load = a.before_load or None
+     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
+     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
+     svc.answer_room = a.answer_room
+diff --git a/src/core/expert_tier_ram.cpp b/src/core/expert_tier_ram.cpp
+index 6b77e04..b0f67b8 100644
+--- a/src/core/expert_tier_ram.cpp
++++ b/src/core/expert_tier_ram.cpp
+@@ -295,7 +295,7 @@ bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
+     if (target_layers < 1 || target_layers >= n_layers_ || s_.n_embd != 768 || s_.n_ff != 4096 ||
+         homes_.file || !homes_.main || !cover_ || homes_.peer || !peers_.empty() || split_stage() || s_.shared_pool ||
+         s_.diag_tier_ram >= 0 || s_.diag_tier_vram >= 0 || !fmt_at_.empty() ||
+-        !pool_ || pool_->active_workers() < 2 || !kernels::cpu::cpu_avx512_ok())
++        !pool_ || pool_->active_workers() < 2 || !(kernels::cpu::cpu_avx512_ok() || kernels::cpu::cpu_avx2_ok()))
+         return true;
+     int device = 0;
+     cudaDeviceProp prop{};
+diff --git a/src/core/head_draws.cpp b/src/core/head_draws.cpp
+index 4304542..58a83b5 100644
+--- a/src/core/head_draws.cpp
++++ b/src/core/head_draws.cpp
+@@ -51,6 +51,7 @@ bool HeadDraws::redraw(const HeadRows& h, int row, kernels::SamplerParams sp, co
+     sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+     sp.allow_mask = mask ? d_mask_ : nullptr;
+     sp.counter += (uint64_t) row;
++    sp.ze_pos += (uint64_t) row;
+     if (reserve_wide && !sp.greedy && sp.temperature > 0.f &&
+         kernels::sampler_list_len(sp.top_k, n_vocab_) > kernels::kSamplerNarrowMax &&
+         !kernels::sampler_wide_reserve(n_vocab_, h.stream)) {
+diff --git a/src/kernels/cpu/mxfp4_avx2.cpp b/src/kernels/cpu/mxfp4_avx2.cpp
+index 47b19dc..b8a3437 100644
+--- a/src/kernels/cpu/mxfp4_avx2.cpp
++++ b/src/kernels/cpu/mxfp4_avx2.cpp
+@@ -16,6 +16,7 @@
+ #define BASALT_MXFP4_VNNI 0
+ #define BASALT_MXFP4_EXPORT(name) name##_base
+ #include "mxfp4_avx2_rows.inc"
++#include "sectors/down_avx2.hpp"
+ 
+ namespace basalt::kernels::cpu {
+ 
+@@ -96,7 +97,7 @@ void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float*
+     int active_cg[kMaxGroups];
+     const int n_active = active_groups<NT>(ff, n_groups, masks, active_cg);
+ 
+-    constexpr int kPfAhead = 2;
++    constexpr int kPfAhead = 3;
+     for (int r_base = r0; r_base < r1; r_base += 64) {
+         const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
+         const auto pf_group = [&](int idx) {
+@@ -110,9 +111,57 @@ void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float*
+                 _mm_prefetch((const char*) (pcols + (size_t) pj * col_stride), _MM_HINT_T0);
+             }
+         };
++        if constexpr (NT == 2 && RP == 32) {
++            // Single-sweep over active groups for NT=2: avoids streaming the expert twice while keeping bit-exact FMAs.
++            alignas(32) float acc[2][64];
++            for (int t = 0; t < 2; ++t)
++                for (int v = 0; v < 8; ++v) _mm256_store_ps(acc[t] + 8 * v, z);
++            const int prime = n_active < kPfAhead ? n_active : kPfAhead;
++            for (int pi = 0; pi < prime; ++pi) pf_group(pi);
++            for (int ai = 0; ai < n_active; ++ai) {
++                if (ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
++                const int cg = active_cg[ai];
++                const uint32_t base_mask = masks[ai];
++                const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
++                const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte;
++                for (int p = 0; p < 64; p += 32) {
++                    const int hi_half = p >= 32;
++                    uint32_t mask = base_mask;
++                    __m256 g[2][4];
++                    for (int t = 0; t < 2; ++t)
++                        for (int v = 0; v < 4; ++v) g[t][v] = z;
++                    while (mask) {
++                        const int j = std::countr_zero(mask);
++                        mask &= mask - 1;
++                        const uint8_t* cp = cols + (size_t) j * col_stride;
++                        const int col = cg * 32 + j;
++                        const __m256 a0 = _mm256_set1_ps(ff[0][col]);
++                        const __m256 a1 = _mm256_set1_ps(ff[1][col]);
++                        const __m128i q0 = _mm_loadu_si128((const __m128i*) cp);
++                        const __m128i q1 = _mm_loadu_si128((const __m128i*) (cp + 16));
++                        const __m128i w0 = _mm_shuffle_epi8(values, _mm_and_si128(hi_half ? _mm_srli_epi16(q0, 4) : q0, m4b));
++                        const __m128i w1 = _mm_shuffle_epi8(values, _mm_and_si128(hi_half ? _mm_srli_epi16(q1, 4) : q1, m4b));
++                        for (int v = 0; v < 4; ++v) {
++                            const __m256 wv = cvt8(v < 2 ? w0 : w1, v & 1);
++                            g[0][v] = _mm256_fmadd_ps(wv, a0, g[0][v]);
++                            g[1][v] = _mm256_fmadd_ps(wv, a1, g[1][v]);
++                        }
++                    }
++                    const uint8_t* sc = g_ptr + (size_t) r_base + (size_t) p;
++                    for (int v = 0; v < 4; ++v) {
++                        const __m256 s = e8m0_half_8(sc + 8 * v);
++                        _mm256_store_ps(acc[0] + p + 8 * v, _mm256_fmadd_ps(g[0][v], s, _mm256_load_ps(acc[0] + p + 8 * v)));
++                        _mm256_store_ps(acc[1] + p + 8 * v, _mm256_fmadd_ps(g[1][v], s, _mm256_load_ps(acc[1] + p + 8 * v)));
++                    }
++                }
++            }
++            for (int t = 0; t < 2; ++t) {
++                float* dst = out[t] + r_base;
++                for (int v = 0; v < 8; ++v) _mm256_storeu_ps(dst + 8 * v, _mm256_load_ps(acc[t] + 8 * v));
++            }
++            continue;
++        }
+         for (int p = 0; p < 64; p += RP) {
+-            // rows r_base + p ..: the low nibbles of the column's bytes p.. for the first 32 rows, the high ones of
+-            // bytes p - 32.. for the last 32
+             const int b0 = p & 31, hi_half = p >= 32;
+             alignas(32) float acc[NT][RP];
+             for (int t = 0; t < NT; ++t)
+diff --git a/src/kernels/cpu/mxfp4_avx2_rows.inc b/src/kernels/cpu/mxfp4_avx2_rows.inc
+index 92f4f0a..738ee84 100644
+--- a/src/kernels/cpu/mxfp4_avx2_rows.inc
++++ b/src/kernels/cpu/mxfp4_avx2_rows.inc
+@@ -235,18 +235,64 @@ inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npai
+     }
+ }
+ 
++// Single-pass multi-token (NT = 2..4): processes 1 row sequentially over even+odd block pairs in ONE memory sweep.
++template <int NT>
++inline void row_dot_1pass(const block_mxfp4* p, int npairs, const TokBuf* tb, float* res_row) {
++    const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
++    const __m256i m4b = _mm256_set1_epi8(0x0f);
++    const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
++#if !BASALT_MXFP4_VNNI
++    const __m256i ones = _mm256_set1_epi16(1);
++#endif
++    __m256 acc1[NT], acc2[NT];
++    for (int t = 0; t < NT; ++t) acc1[t] = acc2[t] = _mm256_setzero_ps();
++    const TokBlk* tke = tb->even;
++    const TokBlk* tko = tb->odd;
++    const float* tde = tb->d_even;
++    const float* tdo = tb->d_odd;
++
++    for (int ip = 0; ip < npairs; ++ip) {
++        if ((ip & 3) == 0) row_ahead(p);
++        const __m256i wu0 = decode_blk(p, values, m4b, nibble);
++        const __m256 sv0 = _mm256_broadcast_ss(&kE8m0Lut.v[p->e]);
++        for (int t = 0; t < NT; ++t) {
++            const __m256 dv = _mm256_broadcast_ss(tde + t);
++#if BASALT_MXFP4_VNNI
++            const __m256i q = _mm256_dpbusd_avx_epi32(tke[t].seed, wu0, tke[t].y);
++#else
++            const __m256i q = _mm256_add_epi32(tke[t].seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu0, tke[t].y), ones));
++#endif
++            acc1[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv0), _mm256_cvtepi32_ps(q), acc1[t]);
++        }
++        const __m256i wu1 = decode_blk(p + 1, values, m4b, nibble);
++        const __m256 sv1 = _mm256_broadcast_ss(&kE8m0Lut.v[p[1].e]);
++        for (int t = 0; t < NT; ++t) {
++            const __m256 dv = _mm256_broadcast_ss(tdo + t);
++#if BASALT_MXFP4_VNNI
++            const __m256i q = _mm256_dpbusd_avx_epi32(tko[t].seed, wu1, tko[t].y);
++#else
++            const __m256i q = _mm256_add_epi32(tko[t].seed, _mm256_madd_epi16(_mm256_maddubs_epi16(wu1, tko[t].y), ones));
++#endif
++            acc2[t] = _mm256_fmadd_ps(_mm256_mul_ps(dv, sv1), _mm256_cvtepi32_ps(q), acc2[t]);
++        }
++        p += 2;
++        tke += NT;
++        tko += NT;
++        tde += NT;
++        tdo += NT;
++    }
++    for (int t = 0; t < NT; ++t) res_row[t] = hsum8(_mm256_add_ps(acc1[t], acc2[t]));
++}
++
+ template <int NT>
+ inline void rows_dot_2(const block_mxfp4* w0, const block_mxfp4* w1, int npairs, const TokBuf* tb,
+                        float (*res)[kMaxT]) {
+     if constexpr (NT == 1) {
+         const block_mxfp4* w[2] = {w0, w1};
+         rows_dot_1tok<2>(w, npairs, tb, res);
+-    } else if constexpr (NT <= kMaxFused2RowT) {
+-        alignas(32) __m256 acc1[2][NT], acc2[2][NT];
+-        dot_half_2row<NT>(w0, w1, npairs, tb->even, tb->d_even, acc1);
+-        dot_half_2row<NT>(w0 + 1, w1 + 1, npairs, tb->odd, tb->d_odd, acc2);
+-        for (int k = 0; k < 2; ++k)
+-            for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
++    } else if constexpr (NT <= 4) {
++        row_dot_1pass<NT>(w0, npairs, tb, res[0]);
++        row_dot_1pass<NT>(w1, npairs, tb, res[1]);
+     } else {
+         // Run both rows on the even half, then both on the odd half: zero accumulator spills in each 1-row pass
+         // while keeping the active token half hot in L1D across both rows.
+@@ -265,6 +311,8 @@ inline void rows_dot_1(const block_mxfp4* w0, int npairs, const TokBuf* tb, floa
+     if constexpr (NT == 1) {
+         const block_mxfp4* w[1] = {w0};
+         rows_dot_1tok<1>(w, npairs, tb, res);
++    } else if constexpr (NT <= 4) {
++        row_dot_1pass<NT>(w0, npairs, tb, res[0]);
+     } else {
+         alignas(32) __m256 acc1[NT], acc2[NT];
+         dot_half_1row<NT>(w0, npairs, tb->even, tb->d_even, acc1);
+diff --git a/src/kernels/cpu/mxfp4_avx2_vnni.cpp b/src/kernels/cpu/mxfp4_avx2_vnni.cpp
+index 4d9b201..d45fc62 100644
+--- a/src/kernels/cpu/mxfp4_avx2_vnni.cpp
++++ b/src/kernels/cpu/mxfp4_avx2_vnni.cpp
+@@ -16,3 +16,4 @@
+ #define BASALT_MXFP4_VNNI 1
+ #define BASALT_MXFP4_EXPORT(name) name##_vnni
+ #include "mxfp4_avx2_rows.inc"
++#include "sectors/down_avx2.hpp"
+diff --git a/src/kernels/cpu/native_expert.cpp b/src/kernels/cpu/native_expert.cpp
+index d27c63e..5227e38 100644
+--- a/src/kernels/cpu/native_expert.cpp
++++ b/src/kernels/cpu/native_expert.cpp
+@@ -389,13 +389,27 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const*
+         u.tail = 0;
+         native_down_rows(u, blob, act, nt, ff, r0, r1);
+         const float c = f.relu2_cap;
+-        for (int t = 0; t < nt; ++t)
+-            for (int r = r0; r < r1; ++r) {
+-                // The positive cap preserves the sign. A nonpositive row squares to +0 after ReLU.
+-                const float x = ff[t][r];
+-                const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
+-                ff[t][r] = v * v;
++        const bool fin = std::isfinite(c);
++        const float inv_c = 1.f / c;
++        for (int t = 0; t < nt; ++t) {
++            float* row = ff[t];
++            if (fin) {
++                for (int r = r0; r < r1; ++r) {
++                    const float x = row[r];
++                    if (x <= 0.f) row[r] = 0.f;
++                    else {
++                        const float v = c * std::tanh(x * inv_c);
++                        row[r] = v * v;
++                    }
++                }
++            } else {
++                for (int r = r0; r < r1; ++r) {
++                    const float x = row[r];
++                    const float v = c * std::tanh(x * inv_c);
++                    row[r] = v * v;
++                }
+             }
++        }
+         return;
+     }
+     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
+diff --git a/src/kernels/cpu/pool.cpp b/src/kernels/cpu/pool.cpp
+index 4533164..889d851 100644
+--- a/src/kernels/cpu/pool.cpp
++++ b/src/kernels/cpu/pool.cpp
+@@ -621,7 +621,7 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
+ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
+     mjobs_ = jobs;
+     nfmt_ = &f;
+-    if (f.down_sectors && !sector_plans_tried_ && cpu_avx512_ok()) {
++    if (f.down_sectors && !sector_plans_tried_ && (cpu_avx512_ok() || cpu_avx2_ok())) {
+         sector_plans_tried_ = true;
+         // If memory is tight, native_down_rows can still read the resident layout directly.
+         sector_plans_.reset(new (std::nothrow) sectors::Plan[kMaxSplitMulti * MAXT]);
+diff --git a/src/kernels/cpu/sectors/down.hpp b/src/kernels/cpu/sectors/down.hpp
+index 4d25c5f..25a5d9b 100644
+--- a/src/kernels/cpu/sectors/down.hpp
++++ b/src/kernels/cpu/sectors/down.hpp
+@@ -1,89 +1,9 @@
+-// MXFP4 x Q8_0. The input belongs to one ReLU-squared row. No predicted masks.
++// MXFP4 x Q8_0 (AVX-512 path). arrange() and prepare() live in down_avx2.hpp / mxfp4_avx2.cpp.
+ #pragma once
+ #include <immintrin.h>
+ #include "planes.hpp"
+ #include <algorithm>
+-#include <bit>
+ namespace basalt::kernels::cpu::sectors {
+-inline void store(uint8_t* p, __m256i x) {
+-    const auto low = _mm256_castsi256_si128(x);
+-    const auto high = _mm256_extracti128_si256(x, 1);
+-    _mm_storel_epi64(reinterpret_cast<__m128i*>(p), low);
+-    _mm_storel_epi64(reinterpret_cast<__m128i*>(p + 512), _mm_srli_si128(low, 8));
+-    _mm_storel_epi64(reinterpret_cast<__m128i*>(p + 256), high);
+-    _mm_storel_epi64(reinterpret_cast<__m128i*>(p + 768), _mm_srli_si128(high, 8));
+-}
+-// Rearrange all nibbles even if an exponent falls outside the fast path. The
+-// caller can then undo the whole operation without a second copy of the model.
+-bool arrange(uint8_t* plane) {
+-    alignas(64) uint8_t tmp[kTile];
+-    int outside = 0;
+-    const __m128i lo = _mm_set1_epi8(15);
+-    for (int tile = 0; tile < kTiles; ++tile, plane += kTile) {
+-        for (int b = 0; b < 128; ++b) {
+-            uint8_t* lane = tmp + (b & 1) * kParity;
+-            uint8_t* scale = lane + (b >> 1) * 64;
+-            uint8_t* qs = lane + 4096 + (b >> 1) * 1024;
+-            for (int t = 0; t < 32; t += 4) {
+-                __m256i x[4];
+-                for (int i = 0; i < 4; ++i) {
+-                    const int r = (t & 16) * 2 + ((t + i) & 15) / 2 + 8 * (i & 1);
+-                    const uint8_t* p = plane + r * kStride + 17 * b;
+-                    const uint8_t* q = p + 16 * kStride;
+-                    scale[r] = *p;
+-                    scale[r + 16] = *q;
+-                    outside |= unsigned(*p - 48) > 122u;
+-                    outside |= unsigned(*q - 48) > 122u;
+-                    __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 1));
+-                    __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 1));
+-                    __m128i even = _mm_or_si128(_mm_and_si128(lo, a), _mm_andnot_si128(lo, _mm_slli_epi16(d, 4)));
+-                    __m128i odd = _mm_or_si128(_mm_and_si128(lo, _mm_srli_epi16(a, 4)), _mm_andnot_si128(lo, d));
+-                    x[i] = _mm256_set_m128i(odd, even);
+-                }
+-                __m256i t0 = _mm256_unpacklo_epi16(x[0], x[1]), t1 = _mm256_unpackhi_epi16(x[0], x[1]);
+-                __m256i t2 = _mm256_unpacklo_epi16(x[2], x[3]), t3 = _mm256_unpackhi_epi16(x[2], x[3]);
+-                store(qs + 2 * t,       _mm256_unpacklo_epi32(t0, t2));
+-                store(qs + 2 * t + 64,  _mm256_unpackhi_epi32(t0, t2));
+-                store(qs + 2 * t + 128, _mm256_unpacklo_epi32(t1, t3));
+-                store(qs + 2 * t + 192, _mm256_unpackhi_epi32(t1, t3));
+-            }
+-        }
+-        std::memcpy(plane, tmp, kTile);
+-    }
+-    return outside == 0;
+-}
+-
+-// Each parity has eight independent dot lanes. Preserve the increasing order
+-// of nonzero terms in every lane. Reuse the same address after a skipped term.
+-// A half scale is either zero or a normal float in [2^-24,4]. The checked
+-// resident E8M0 range [48,170] keeps all nonzero products and sums normal.
+-// Zero scales can occur even with nonzero bytes after underflow.
+-void prepare(const uint8_t* input, Plan& p) {
+-    uint32_t signs = 0;
+-    p.valid = false;
+-    for (int a = 0; a < 2; ++a) {
+-        int used[8] = {};
+-        for (unsigned k = 0; k < 64; ++k) {
+-            const uint8_t* b = input + 34 * (2 * k + a);
+-            uint16_t d;
+-            std::memcpy(&d, b, sizeof d);
+-            if (d == 0) continue;
+-            if (d > 0x4400u) return;
+-            uint32_t adjust = std::bit_cast<uint32_t>(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d)))) - (128u << 23);
+-            for (int g = 0; g < 8; ++g) {
+-                const uint32_t u = load32(b + 2 + 4 * g);
+-                signs |= u;
+-                // Missing halves may reread the other half, since their input is zero.
+-                const unsigned off0 = k * 1024u + (unsigned((u & 65535u) == 0) << 9);
+-                const unsigned off1 = k * 1024u + (unsigned((u >> 16) != 0) << 9);
+-                p.terms[a][g][used[g]] = {off0 | (off1 << 16), u, adjust};
+-                used[g] += u != 0;
+-            }
+-        }
+-        std::memcpy(p.used[a], used, sizeof used);
+-    }
+-    p.valid = !(signs & 0x80808080u);
+-}
+ 
+ struct Pair { __m512 a, b; };
+ inline Pair plus(Pair x, Pair y) { return {_mm512_add_ps(x.a, y.a), _mm512_add_ps(x.b, y.b)}; }
+@@ -115,7 +35,7 @@ inline Pair product(const uint8_t* lane, const Entry* list, int n, int g, int ha
+     return {a,b};
+ }
+ 
+-void apply(const uint8_t* plane, const Plan& p, float* dst, int lo, int hi) {
++void apply_avx512(const uint8_t* plane, const Plan& p, float* dst, int lo, int hi) {
+     for (int r = lo & ~31; r < hi; r += 32) {
+         const int half = (r >> 5) & 1;
+         const uint8_t* tile = plane + (r >> 6) * kTile;
+diff --git a/src/kernels/cpu/sectors/down_avx2.hpp b/src/kernels/cpu/sectors/down_avx2.hpp
+new file mode 100644
+index 0000000..da6ee42
+--- /dev/null
++++ b/src/kernels/cpu/sectors/down_avx2.hpp
+@@ -0,0 +1,209 @@
++// MXFP4 x Q8_0 sector down-projection for AVX2 and AVX-VNNI (bitwise identical to AVX-512 and ggml_vec_dot_mxfp4_q8_0).
++// Included by mxfp4_avx2.cpp (BASALT_MXFP4_VNNI 0) and mxfp4_avx2_vnni.cpp (BASALT_MXFP4_VNNI 1).
++#pragma once
++#include <immintrin.h>
++#include "basalt/kernels/cpu/expert_layout.hpp"
++#include "planes.hpp"
++#include <algorithm>
++#include <bit>
++#include <cstring>
++
++namespace basalt::kernels::cpu::sectors {
++
++#if !BASALT_MXFP4_VNNI
++inline void store(uint8_t* p, __m256i x) {
++    const auto low = _mm256_castsi256_si128(x);
++    const auto high = _mm256_extracti128_si256(x, 1);
++    _mm_storel_epi64(reinterpret_cast<__m128i*>(p), low);
++    _mm_storel_epi64(reinterpret_cast<__m128i*>(p + 512), _mm_srli_si128(low, 8));
++    _mm_storel_epi64(reinterpret_cast<__m128i*>(p + 256), high);
++    _mm_storel_epi64(reinterpret_cast<__m128i*>(p + 768), _mm_srli_si128(high, 8));
++}
++
++bool arrange(uint8_t* plane) {
++    alignas(64) uint8_t tmp[kTile];
++    int outside = 0;
++    const __m128i lo = _mm_set1_epi8(15);
++    for (int tile = 0; tile < kTiles; ++tile, plane += kTile) {
++        for (int b = 0; b < 128; ++b) {
++            uint8_t* lane = tmp + (b & 1) * kParity;
++            uint8_t* scale = lane + (b >> 1) * 64;
++            uint8_t* qs = lane + 4096 + (b >> 1) * 1024;
++            for (int t = 0; t < 32; t += 4) {
++                __m256i x[4];
++                for (int i = 0; i < 4; ++i) {
++                    const int r = (t & 16) * 2 + ((t + i) & 15) / 2 + 8 * (i & 1);
++                    const uint8_t* p = plane + r * kStride + 17 * b;
++                    const uint8_t* q = p + 16 * kStride;
++                    scale[r] = *p;
++                    scale[r + 16] = *q;
++                    outside |= unsigned(*p - 48) > 122u;
++                    outside |= unsigned(*q - 48) > 122u;
++                    __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 1));
++                    __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 1));
++                    __m128i even = _mm_or_si128(_mm_and_si128(lo, a), _mm_andnot_si128(lo, _mm_slli_epi16(d, 4)));
++                    __m128i odd = _mm_or_si128(_mm_and_si128(lo, _mm_srli_epi16(a, 4)), _mm_andnot_si128(lo, d));
++                    x[i] = _mm256_set_m128i(odd, even);
++                }
++                __m256i t0 = _mm256_unpacklo_epi16(x[0], x[1]), t1 = _mm256_unpackhi_epi16(x[0], x[1]);
++                __m256i t2 = _mm256_unpacklo_epi16(x[2], x[3]), t3 = _mm256_unpackhi_epi16(x[2], x[3]);
++                store(qs + 2 * t,       _mm256_unpacklo_epi32(t0, t2));
++                store(qs + 2 * t + 64,  _mm256_unpackhi_epi32(t0, t2));
++                store(qs + 2 * t + 128, _mm256_unpacklo_epi32(t1, t3));
++                store(qs + 2 * t + 192, _mm256_unpackhi_epi32(t1, t3));
++            }
++        }
++        std::memcpy(plane, tmp, kTile);
++    }
++    return outside == 0;
++}
++
++void prepare(const uint8_t* input, Plan& p) {
++    uint32_t signs = 0;
++    p.valid = false;
++    for (int a = 0; a < 2; ++a) {
++        int used[8] = {};
++        for (unsigned k = 0; k < 64; ++k) {
++            const uint8_t* b = input + 34 * (2 * k + a);
++            uint16_t d;
++            std::memcpy(&d, b, sizeof d);
++            if (d == 0) continue;
++            if (d > 0x4400u) return;
++            uint32_t adjust = std::bit_cast<uint32_t>(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d)))) - (128u << 23);
++            for (int g = 0; g < 8; ++g) {
++                const uint32_t u = load32(b + 2 + 4 * g);
++                signs |= u;
++                const unsigned off0 = k * 1024u + (unsigned((u & 65535u) == 0) << 9);
++                const unsigned off1 = k * 1024u + (unsigned((u >> 16) != 0) << 9);
++                p.terms[a][g][used[g]] = {off0 | (off1 << 16), u, adjust};
++                used[g] += u != 0;
++            }
++        }
++        std::memcpy(p.used[a], used, sizeof used);
++    }
++    p.valid = !(signs & 0x80808080u);
++}
++#endif
++
++namespace {
++
++struct Quad256 { __m256 a0, a1, b0, b1; };
++
++inline Quad256 plus256(Quad256 x, Quad256 y) {
++    return {
++        _mm256_add_ps(x.a0, y.a0),
++        _mm256_add_ps(x.a1, y.a1),
++        _mm256_add_ps(x.b0, y.b0),
++        _mm256_add_ps(x.b1, y.b1),
++    };
++}
++
++inline __m256i dot_u8_s8_256(__m256i u, __m256i w, __m256i aux) {
++#if BASALT_MXFP4_VNNI
++    return _mm256_dpbusd_avx_epi32(aux, u, w);
++#else
++    return _mm256_madd_epi16(_mm256_maddubs_epi16(u, w), aux);
++#endif
++}
++
++inline Quad256 product_avx2(const uint8_t* lane, const Entry* list, int n, int g, int half) {
++    const __m128i lut128 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
++    const __m256i lut = _mm256_broadcastsi128_si256(lut128);
++    const __m256i nibble = _mm256_set1_epi8(15);
++#if BASALT_MXFP4_VNNI
++    const __m256i aux = _mm256_setzero_si256();
++#else
++    const __m256i aux = _mm256_set1_epi16(1);
++#endif
++    const uint8_t* weights = lane + 4096 + 64 * g + 32 * half;
++    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
++    __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
++
++    for (int i = 0; i < n; ++i) {
++        if (i + 2 < n) {
++            const unsigned pf = list[i + 2].index;
++            _mm_prefetch(reinterpret_cast<const char*>(weights + (pf & 65535u)), _MM_HINT_T0);
++            _mm_prefetch(reinterpret_cast<const char*>(weights + (pf >> 16)), _MM_HINT_T0);
++        }
++        const unsigned pos = list[i].index;
++        const __m256i low = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + (pos & 65535u)));
++        const __m256i high = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + (pos >> 16)));
++        const __m256i ulo = _mm256_unpacklo_epi16(low, high);
++        const __m256i uhi = _mm256_unpackhi_epi16(low, high);
++        const __m256i w0 = _mm256_castps_si256(
++            _mm256_shuffle_ps(_mm256_castsi256_ps(ulo), _mm256_castsi256_ps(uhi), _MM_SHUFFLE(2, 0, 2, 0)));
++        const __m256i w1 = _mm256_castps_si256(
++            _mm256_shuffle_ps(_mm256_castsi256_ps(ulo), _mm256_castsi256_ps(uhi), _MM_SHUFFLE(3, 1, 3, 1)));
++
++        const __m256i u = _mm256_set1_epi32(static_cast<int>(list[i].input));
++        const __m256i adj = _mm256_set1_epi32(static_cast<int>(list[i].adjust));
++        const uint8_t* s = lane + ((pos >> 4) & 4032) + 32 * half;
++
++        const __m256i e_a0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 0)));
++        const __m256i e_a1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 8)));
++        const __m256i e_b0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 16)));
++        const __m256i e_b1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + 24)));
++
++        const __m256 d_a0 = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(e_a0, 23), adj));
++        const __m256 d_a1 = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(e_a1, 23), adj));
++        const __m256 d_b0 = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(e_b0, 23), adj));
++        const __m256 d_b1 = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(e_b1, 23), adj));
++
++        const __m256i l0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(w0, nibble));
++        const __m256i l1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(w1, nibble));
++        const __m256i h0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(w0, 4), nibble));
++        const __m256i h1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(w1, 4), nibble));
++
++        a0 = _mm256_fmadd_ps(d_a0, _mm256_cvtepi32_ps(dot_u8_s8_256(u, l0, aux)), a0);
++        a1 = _mm256_fmadd_ps(d_a1, _mm256_cvtepi32_ps(dot_u8_s8_256(u, l1, aux)), a1);
++        b0 = _mm256_fmadd_ps(d_b0, _mm256_cvtepi32_ps(dot_u8_s8_256(u, h0, aux)), b0);
++        b1 = _mm256_fmadd_ps(d_b1, _mm256_cvtepi32_ps(dot_u8_s8_256(u, h1, aux)), b1);
++    }
++    return {a0, a1, b0, b1};
++}
++
++}  // namespace
++
++#if BASALT_MXFP4_VNNI
++void apply_avx2_vnni(const uint8_t* plane, const Plan& p, float* dst, int lo, int hi) {
++#else
++void apply_avx2(const uint8_t* plane, const Plan& p, float* dst, int lo, int hi) {
++#endif
++    for (int r = lo & ~31; r < hi; r += 32) {
++        const int half = (r >> 5) & 1;
++        const uint8_t* tile = plane + (r >> 6) * kTile;
++        Quad256 sums[8];
++        for (int g = 0; g < 8; ++g) {
++            Quad256 a = product_avx2(tile, p.terms[0][g], p.used[0][g], g, half);
++            Quad256 b = product_avx2(tile + kParity, p.terms[1][g], p.used[1][g], g, half);
++            sums[g] = plus256(a, b);
++        }
++        for (int d = 4; d; d >>= 1)
++            for (int i = 0; i < d; ++i) sums[i] = plus256(sums[i], sums[i + d]);
++        if (r >= lo && r + 32 <= hi) {
++            _mm256_storeu_ps(dst + r + 0, sums[0].a0);
++            _mm256_storeu_ps(dst + r + 8, sums[0].a1);
++            _mm256_storeu_ps(dst + r + 16, sums[0].b0);
++            _mm256_storeu_ps(dst + r + 24, sums[0].b1);
++        } else {
++            alignas(32) float block[32];
++            _mm256_store_ps(block + 0, sums[0].a0);
++            _mm256_store_ps(block + 8, sums[0].a1);
++            _mm256_store_ps(block + 16, sums[0].b0);
++            _mm256_store_ps(block + 24, sums[0].b1);
++            const int start = std::max(lo, r), end = std::min(hi, r + 32);
++            std::memcpy(dst + start, block + (start - r), (end - start) * sizeof(float));
++        }
++    }
++}
++
++#if !BASALT_MXFP4_VNNI
++void apply(const uint8_t* plane, const Plan& p, float* dst, int lo, int hi) {
++    static const int mode = cpu_avx512_ok() ? 2 : (cpu_avxvnni_ok() ? 1 : 0);
++    if (mode == 2) apply_avx512(plane, p, dst, lo, hi);
++    else if (mode == 1) apply_avx2_vnni(plane, p, dst, lo, hi);
++    else apply_avx2(plane, p, dst, lo, hi);
++}
++#endif
++
++}  // namespace basalt::kernels::cpu::sectors
+diff --git a/src/kernels/cpu/sectors/planes.hpp b/src/kernels/cpu/sectors/planes.hpp
+index 8ed81d5..4c2d9c4 100644
+--- a/src/kernels/cpu/sectors/planes.hpp
++++ b/src/kernels/cpu/sectors/planes.hpp
+@@ -68,8 +68,11 @@ struct alignas(64) Plan {
+     bool valid;
+ };
+ 
+-// Only the AVX-512 translation unit contains the vector instructions.
++// arrange() and prepare() live in mxfp4_avx2.cpp (AVX2 + F16C); apply() dispatches across AVX-512, AVX2-VNNI, and AVX2.
+ bool arrange(uint8_t* plane);
+ void prepare(const uint8_t* input, Plan& plan);
+ void apply(const uint8_t* plane, const Plan& plan, float* dst, int lo, int hi);
++void apply_avx512(const uint8_t* plane, const Plan& plan, float* dst, int lo, int hi);
++void apply_avx2(const uint8_t* plane, const Plan& plan, float* dst, int lo, int hi);
++void apply_avx2_vnni(const uint8_t* plane, const Plan& plan, float* dst, int lo, int hi);
+ } // namespace basalt::kernels::cpu::sectors
+diff --git a/src/kernels/cuda/dense_ops_candidates.cuh b/src/kernels/cuda/dense_ops_candidates.cuh
+index 61988bf..14f9a09 100644
+--- a/src/kernels/cuda/dense_ops_candidates.cuh
++++ b/src/kernels/cuda/dense_ops_candidates.cuh
+@@ -85,21 +85,41 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
+     int pick = best;
+     if (draw.temperature > 0.0f && finite_best) {
+         const float inv_t = 1.0f / draw.temperature;
+-        float zt = 0.0f;
+-        for (int k = 0; k < top; ++k) {
+-            if (score[k] > -INFINITY)
+-                zt += (score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t);
+-        }
+-        const float u = philox_uniform(draw.seed, (uint64_t) (draw.pos0 + p), kPhiloxDraft) * zt;
+-        float cum = 0.0f;
+-        bool found = false;
+-        for (int k = 0; k < top; ++k) {
+-            const float e = score[k] > -INFINITY
+-                                ? ((score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t))
+-                                : 0.0f;
+-            if (draw.q_p) draw.q_p[(size_t) p * top + k] = e / zt;
+-            cum += e;
+-            if (!found && e > 0.0f && u < cum) { pick = k; found = true; }
++        if (draw.ze_gumbel) {
++            // Exact Zero Entropy Gumbel-Max linear draft selection (for batched C>1 decoding).
++            // Do not apply top_p over the truncated top-16 shortlist; only apply exact min_p and top_k (< top).
++            const float min_th = draw.min_p > 0.0f ? (best_s + logf(draw.min_p)) : -INFINITY;
++            const int lim = (draw.top_k > 0 && draw.top_k < top) ? draw.top_k : top;
++            const uint64_t rpos = (uint64_t) (draw.pos0 + p);
++            double best_sc = -INFINITY;
++            pick = best;
++            for (int k = 0; k < lim; ++k) {
++                const int32_t cid = __float_as_int(row[2 + 2 * k]);
++                if (cid >= 0 && score[k] > -INFINITY && score[k] >= min_th) {
++                    const double sc = (double) ((score[k] - best_s) * inv_t) + ze_gumbel(draw.seed, rpos, cid);
++                    if (sc > best_sc) { best_sc = sc; pick = k; }
++                }
++            }
++            if (draw.q_p) {
++                for (int k = 0; k < top; ++k) draw.q_p[(size_t) p * top + k] = k == pick ? 1.0f : 0.0f;
++            }
++        } else {
++            float zt = 0.0f;
++            for (int k = 0; k < top; ++k) {
++                if (score[k] > -INFINITY)
++                    zt += (score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t);
++            }
++            const float u = philox_uniform(draw.seed, (uint64_t) (draw.pos0 + p), kPhiloxDraft) * zt;
++            float cum = 0.0f;
++            bool found = false;
++            for (int k = 0; k < top; ++k) {
++                const float e = score[k] > -INFINITY
++                                    ? ((score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t))
++                                    : 0.0f;
++                if (draw.q_p) draw.q_p[(size_t) p * top + k] = e / zt;
++                cum += e;
++                if (!found && e > 0.0f && u < cum) { pick = k; found = true; }
++            }
+         }
+     } else if (draw.q_p) {
+         for (int k = 0; k < top; ++k) draw.q_p[(size_t) p * top + k] = k == best ? 1.0f : 0.0f;
+@@ -161,7 +181,8 @@ template <bool Tree>
+ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
+                                        const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
+                                        const int32_t* __restrict__ anchor, float* __restrict__ pairs, SelectorRows sel,
+-                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
++                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale,
++                                       ZeTreeParams ze = {}) {
+     pdl_wait();
+     const int kp = blockIdx.x, p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+     if (p == 0 && kp > 0) return;
+@@ -206,10 +227,76 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
+         float z = 0.0f;
+         for (int k = 0; k < top; ++k) z += __shfl_sync(0xffffffffu, k < 32 ? t[0] : t[1], k & 31);   // in candidate order
+         const float lse = (isfinite(m) && z > 0.0f) ? m + logf(z) : 0.0f;
++        if (ze.temperature > 0.0f && isfinite(m) && z > 0.0f) {
++            // Zero Entropy Speculation (arXiv:2612.25280): condition best-first tree posterior on shared Gumbel(0,1).
++            // Preserve the full drafter shortlist (no partial-subset top_p over-truncation); apply exact T=1 min_p.
++            const int k_cap = (ze.top_k > 0 && ze.top_k < top) ? ze.top_k : top;
++            float raw[2], rm = -INFINITY;
+ #pragma unroll
+-        for (int j = 0; j < 2; ++j) {
+-            const int k = lane + 32 * j;
+-            if (k < top) out[k] = isfinite(e[j]) ? e[j] - lse : -INFINITY;
++            for (int j = 0; j < 2; ++j) {
++                const int k = lane + 32 * j;
++                raw[j] = -INFINITY;
++                if (k < k_cap) {
++                    const int32_t cand = __float_as_int(row[2 + 2 * k]);
++                    if (cand >= 0) {
++                        const float v = prev >= 0 ? dots[k] : 0.0f;
++                        const float r0 = row[3 + 2 * k] + v;
++                        if (isfinite(r0)) raw[j] = r0;
++                    }
++                }
++                if (raw[j] > rm) rm = raw[j];
++            }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, o));
++            const float min_raw = ze.min_p > 0.0f ? (rm + logf(ze.min_p)) : -INFINITY;
++            const float inv_t = 1.0f / ze.temperature;
++            float lp[2], lm = -INFINITY;
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int k = lane + 32 * j;
++                lp[j] = (k < k_cap && isfinite(raw[j]) && raw[j] >= min_raw) ? (raw[j] * inv_t) : -INFINITY;
++                if (lp[j] > lm) lm = lp[j];
++            }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, o));
++            float qz = 0.0f, qe[2];
++#pragma unroll
++            for (int j = 0; j < 2; ++j) qe[j] = isfinite(lp[j]) ? expf(lp[j] - lm) : 0.0f;
++            for (int k = 0; k < top; ++k) qz += __shfl_sync(0xffffffffu, k < 32 ? qe[0] : qe[1], k & 31);
++            const float qlse = qz > 0.0f ? lm + logf(qz) : 0.0f;
++            float zs[2], zm = -INFINITY;
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int k = lane + 32 * j;
++                zs[j] = -INFINITY;
++                if (k < k_cap && isfinite(lp[j])) {
++                    const int32_t cand = __float_as_int(row[2 + 2 * k]);
++                    if (cand >= 0) {
++                        const double g = ze_gumbel(ze.seed, ze.pos + (uint64_t) p, cand);
++                        zs[j] = ze.beta * ((lp[j] - qlse) + (float) g);
++                    }
++                }
++                if (zs[j] > zm) zm = zs[j];
++            }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) zm = fmaxf(zm, __shfl_xor_sync(0xffffffffu, zm, o));
++            float zt[2];
++#pragma unroll
++            for (int j = 0; j < 2; ++j) zt[j] = isfinite(zm) && isfinite(zs[j]) ? expf(zs[j] - zm) : 0.0f;
++            float zz = 0.0f;
++            for (int k = 0; k < top; ++k) zz += __shfl_sync(0xffffffffu, k < 32 ? zt[0] : zt[1], k & 31);
++            const float zlse = (isfinite(zm) && zz > 0.0f) ? zm + logf(zz) : 0.0f;
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int k = lane + 32 * j;
++                if (k < top) out[k] = isfinite(zs[j]) ? zs[j] - zlse : -INFINITY;
++            }
++        } else {
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int k = lane + 32 * j;
++                if (k < top) out[k] = isfinite(e[j]) ? e[j] - lse : -INFINITY;
++            }
+         }
+     }
+ }
+diff --git a/src/kernels/cuda/dense_ops_candidates_entry.cuh b/src/kernels/cuda/dense_ops_candidates_entry.cuh
+index 095e543..fbd8d1b 100644
+--- a/src/kernels/cuda/dense_ops_candidates_entry.cuh
++++ b/src/kernels/cuda/dense_ops_candidates_entry.cuh
+@@ -29,7 +29,7 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
+     const cudaStream_t st = (cudaStream_t) stream;
+     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
+         launch_pdl(candidate_pairs_kernel<false>, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
+-                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale);
++                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale, ZeTreeParams{});
+         launch_pdl(candidate_walk_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
+                    conf, draw, u_scale, c_scale);
+     } else {
+@@ -314,7 +314,7 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
+ 
+ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
+-                    const float* u_scale, const float* c_scale, float* pairs) {
++                    const float* u_scale, const float* c_scale, float* pairs, ZeTreeParams ze) {
+     if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
+         basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
+         std::exit(1);
+@@ -322,7 +322,7 @@ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, c
+     const cudaStream_t st = (cudaStream_t) stream;
+     if (pairs != nullptr && max_depth > 0 && max_depth <= 65535) {   // the depths are the pair launch's grid height
+         launch_pdl(candidate_pairs_kernel<true>, dim3((unsigned) top, (unsigned) max_depth), dim3((unsigned) (std::min(top, 32) * 32)), 0,
+-                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale);
++                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale, ze);
+         launch_pdl(candidate_tree_pairs_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, max_depth,
+                    n_nodes, out, (const float*) pairs);
+     } else {
+diff --git a/src/kernels/cuda/mx_screen.cu b/src/kernels/cuda/mx_screen.cu
+index 6f1998f..818c4ea 100644
+--- a/src/kernels/cuda/mx_screen.cu
++++ b/src/kernels/cuda/mx_screen.cu
+@@ -190,20 +190,38 @@ __global__ void __launch_bounds__(32) mx_screen_pick_kernel(int n_tiles, const f
+             e2[j] = exp((double) (s_ex[j] * inv_t) - smx);
+             z2 += e2[j];
+         }
+-        const float u_rng = philox_uniform(draw->seed, (uint64_t) (draw->pos + 1 + step), kPhiloxDraft);
+-        double cum = 0.0;
+         int pick_idx = m - 1;
+-        bool found = false;
+-        for (int j = 0; j < m; ++j) {
+-            const double qj = z2 > 0.0 ? e2[j] / z2 : (j == 0 ? 1.0 : 0.0);
+-            out_q_ids[j] = s_id[j];
+-            out_q_p[j] = (float) qj;
+-            cum += qj;
+-            if (!found && (double) u_rng < cum) { pick_idx = j; found = true; }
++        if (draw->ze_gumbel) {
++            const uint64_t rpos = (uint64_t) (draw->pos + 1 + step);
++            const double alpha = (double) draw->ze_alpha;
++            double best_sc = -INFINITY;
++            pick_idx = 0;
++            for (int j = 0; j < m; ++j) {
++                const double qj = z2 > 0.0 ? e2[j] / z2 : (j == 0 ? 1.0 : 0.0);
++                if (out_q_ids) out_q_ids[j] = s_id[j];
++                if (out_q_p) out_q_p[j] = (float) qj;
++                if (qj > 0.0) {
++                    const double sc = ::log(qj) + alpha * ze_gumbel(draw->seed, rpos, s_id[j]);
++                    if (sc > best_sc) { best_sc = sc; pick_idx = j; }
++                }
++            }
++        } else {
++            const float u_rng = philox_uniform(draw->seed, (uint64_t) (draw->pos + 1 + step), kPhiloxDraft);
++            double cum = 0.0;
++            bool found = false;
++            for (int j = 0; j < m; ++j) {
++                const double qj = z2 > 0.0 ? e2[j] / z2 : (j == 0 ? 1.0 : 0.0);
++                if (out_q_ids) out_q_ids[j] = s_id[j];
++                if (out_q_p) out_q_p[j] = (float) qj;
++                cum += qj;
++                if (!found && (double) u_rng < cum) { pick_idx = j; found = true; }
++            }
+         }
+-        for (int j = m; j < kCap; ++j) {
+-            out_q_ids[j] = -1;
+-            out_q_p[j] = 0.0f;
++        if (out_q_ids || out_q_p) {
++            for (int j = m; j < kCap; ++j) {
++                if (out_q_ids) out_q_ids[j] = -1;
++                if (out_q_p) out_q_p[j] = 0.0f;
++            }
+         }
+         *out_id = s_id[pick_idx];
+         // Preserve full [0, 1] dynamic range for DraftPolicy confidence calibration bins.
+diff --git a/src/kernels/cuda/mx_vhead.cu b/src/kernels/cuda/mx_vhead.cu
+index b190882..ef58672 100644
+--- a/src/kernels/cuda/mx_vhead.cu
++++ b/src/kernels/cuda/mx_vhead.cu
+@@ -64,7 +64,7 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint
+ // Cooperative 16-warp (WPB=16) exact 16-row x up-to-8-column MXFP8 product, matching native_mxfp8_mmvq's 8-logical-warp
+ // 4-chain reduction tree bit-for-bit.  Only entries whose 8-bit column mask enables `col` are written back to `y`
+ // (column c at y + c ld_y).
+-template <int N_IN>
++template <int N_IN, int Unroll = 4>
+ __device__ __forceinline__ void mx_rescore_group16(const uint8_t* __restrict__ w_base,
+                                                    const uint32_t* __restrict__ x_u32, float* __restrict__ y,
+                                                    int64_t ld_y, int c0, int sc, const uint32_t* __restrict__ list,
+@@ -87,7 +87,7 @@ __device__ __forceinline__ void mx_rescore_group16(const uint8_t* __restrict__ w
+     const uint32_t* x1 = 2 * t + 1 < sc ? x_u32 + (int64_t) (c0 + 2 * t + 1) * XWORDS : nullptr;
+     float acc[2][4] = {};
+     constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+-#pragma unroll 4
++#pragma unroll Unroll
+     for (int m = 0; m < (NB + 15) / 16; ++m) {
+         const int u = wp + 16 * m;
+         if (u >= NB) break;
+@@ -552,6 +552,83 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
+ #endif
+ }
+ 
++// Append up to four rows per lane. Each entry carries its column mask in the high byte.
++// Return whether another full step could overflow the general scan's list.
++__device__ __forceinline__ bool mx_vrescore_list(const float* y, int64_t ld_y, int r4, int n4, int sc_from, int sc,
++                                                  int c0, const float* thr, int lane, uint32_t* list, unsigned& count) {
++    uint32_t cm0 = 0u, cm1 = 0u, cm2 = 0u, cm3 = 0u;
++    if (r4 < n4) {
++        for (int col = sc_from; col < sc; ++col) {
++            const float th = thr[col];
++            const float4 v = __ldcg(reinterpret_cast<const float4*>(y + (size_t) (c0 + col) * (size_t) ld_y) + r4);
++            const uint32_t bit = 1u << col;
++            if (v.x >= th) cm0 |= bit;
++            if (v.y >= th) cm1 |= bit;
++            if (v.z >= th) cm2 |= bit;
++            if (v.w >= th) cm3 |= bit;
++        }
++    }
++    const int cnt = (cm0 != 0u) + (cm1 != 0u) + (cm2 != 0u) + (cm3 != 0u);
++    int pre = cnt;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++        const int u = __shfl_up_sync(0xffffffffu, pre, o);
++        if (lane >= o) pre += u;
++    }
++    const int wtot = __shfl_sync(0xffffffffu, pre, 31);
++    bool full = false;
++    if (wtot > 0) {
++        unsigned base = 0;
++        if (lane == 31) base = atomicAdd(&count, (unsigned) wtot);
++        base = __shfl_sync(0xffffffffu, base, 31);
++        full = base + (unsigned) wtot > (unsigned) (VLIST - 4 * VRESCORE);
++        base += (unsigned) (pre - cnt);
++        if (cm0 != 0u) list[base++] = (cm0 << 24) | (uint32_t) (4 * r4 + 0);
++        if (cm1 != 0u) list[base++] = (cm1 << 24) | (uint32_t) (4 * r4 + 1);
++        if (cm2 != 0u) list[base++] = (cm2 << 24) | (uint32_t) (4 * r4 + 2);
++        if (cm3 != 0u) list[base++] = (cm3 << 24) | (uint32_t) (4 * r4 + 3);
++    }
++    return full;
++}
++
++constexpr int kStripedRows = 262144;
++constexpr int kStripedBlocks = 256;
++
++template <int N_IN>
++__device__ __forceinline__ void mx_vrescore_striped(int block, const uint8_t* __restrict__ w,
++                                                     const uint32_t* __restrict__ x_u32, float* __restrict__ y,
++                                                     int ncols, const VScratch* __restrict__ vs) {
++    constexpr int run = 8;
++    constexpr int scans = kStripedRows / (4 * kStripedBlocks);
++    static_assert(scans <= VRESCORE && scans % run == 0 && scans * 4 * kStripedBlocks == kStripedRows);
++    __shared__ uint32_t list[4 * scans];
++    __shared__ float s_part[8 * 16 * 17];
++    __shared__ float thr[8];
++    __shared__ unsigned count;
++    const int tid = threadIdx.x;
++    pdl_wait();
++    if (tid < ncols) thr[tid] = __ldcg(&vs->thr[tid]);
++    if (tid == 0) count = 0u;
++    __syncthreads();
++    const int band = tid / run;
++    const int stripe = (block + band) % kStripedBlocks;
++    const int r4 = (band * kStripedBlocks + stripe) * run + tid % run;
++    mx_vrescore_list(y, kStripedRows, r4, kStripedRows / 4, 0, ncols, 0, thr, tid & 31, list, count);
++    __syncthreads();
++    const unsigned n = count;
++    const unsigned ng = (n + 15u) >> 4;
++    for (unsigned grp = 0u; grp < ng; ++grp)
++        mx_rescore_group16<N_IN, 6>(w, x_u32, y, kStripedRows, 0, ncols, list, grp, n, tid, s_part);
++}
++
++template <int N_IN>
++__global__ void __launch_bounds__(VRESCORE) mx_vrescore_striped_kernel(const uint8_t* __restrict__ w,
++                                                                       const uint32_t* __restrict__ x_u32,
++                                                                       float* __restrict__ y, int ncols,
++                                                                       const VScratch* __restrict__ vs) {
++    mx_vrescore_striped<N_IN>(blockIdx.x, w, x_u32, y, ncols, vs);
++}
++
+ // Rescore every row at or above its column's threshold exactly (native_mxfp8_mmvq's bits), in 8-column slabs with
+ // 16 warps cooperating per 16-row group on FP16 tensor cores.  Each listed row carries an 8-bit column mask in its top
+ // byte so unioned candidates share weight loads while untouched columns keep their exact single-column approximate bits.
+@@ -579,39 +656,7 @@ __global__ void __launch_bounds__(VRESCORE) mx_vrescore_kernel(const uint8_t* __
+         __syncthreads();
+         for (int i0 = blockIdx.x * step; i0 < n4; i0 += gridDim.x * step) {
+             const int r4 = i0 + tid;
+-            uint32_t cm0 = 0u, cm1 = 0u, cm2 = 0u, cm3 = 0u;
+-            if (r4 < n4) {
+-                for (int col = sc_from; col < sc; ++col) {
+-                    const float th = thr[col];
+-                    const float4 v =
+-                        __ldcg(reinterpret_cast<const float4*>(y + (size_t) (c0 + col) * (size_t) ld_y) + r4);
+-                    const uint32_t bit = 1u << col;
+-                    if (v.x >= th) cm0 |= bit;
+-                    if (v.y >= th) cm1 |= bit;
+-                    if (v.z >= th) cm2 |= bit;
+-                    if (v.w >= th) cm3 |= bit;
+-                }
+-            }
+-            const int cnt = (cm0 != 0u) + (cm1 != 0u) + (cm2 != 0u) + (cm3 != 0u);
+-            int pre = cnt;
+-#pragma unroll
+-            for (int o = 1; o < 32; o <<= 1) {
+-                const int u = __shfl_up_sync(0xffffffffu, pre, o);
+-                if (lane >= o) pre += u;
+-            }
+-            const int wtot = __shfl_sync(0xffffffffu, pre, 31);
+-            bool full = false;
+-            if (wtot > 0) {
+-                unsigned base = 0;
+-                if (lane == 31) base = atomicAdd(&count, (unsigned) wtot);
+-                base = __shfl_sync(0xffffffffu, base, 31);
+-                full = base + (unsigned) wtot > (unsigned) (VLIST - 4 * step);
+-                base += (unsigned) (pre - cnt);
+-                if (cm0 != 0u) list[base++] = (cm0 << 24) | (uint32_t) (4 * r4 + 0);
+-                if (cm1 != 0u) list[base++] = (cm1 << 24) | (uint32_t) (4 * r4 + 1);
+-                if (cm2 != 0u) list[base++] = (cm2 << 24) | (uint32_t) (4 * r4 + 2);
+-                if (cm3 != 0u) list[base++] = (cm3 << 24) | (uint32_t) (4 * r4 + 3);
+-            }
++            const bool full = mx_vrescore_list(y, ld_y, r4, n4, sc_from, sc, c0, thr, lane, list, count);
+             if (__syncthreads_or(full) || i0 + gridDim.x * step >= n4) {
+                 const unsigned n = count;
+                 const unsigned ng = (n + 15u) >> 4;
+@@ -730,6 +775,13 @@ void vscore_dispatch(const void* proxy, const void* x_q8_1, float* y, int n_out,
+ template <int N_IN>
+ void vrescore_launch(const void* weights, const void* x_q8_1, float* y, int n_out, int64_t ld_y, int ncols,
+                      const VScratch* vs, const int* col_from, cudaStream_t s) {
++    if constexpr (N_IN == 3072) {
++        if (n_out == kStripedRows && ld_y == n_out && !col_from && ncols >= 2 && ncols <= 8 && sm_count() >= 64) {
++            launch_pdl(mx_vrescore_striped_kernel<N_IN>, dim3(kStripedBlocks), dim3(VRESCORE), 0, s,
++                       (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, ncols, vs);
++            return;
++        }
++    }
+     launch_pdl(mx_vrescore_kernel<N_IN>, dim3((unsigned) (2 * sm_count())), dim3(VRESCORE), 0, s,
+                (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, n_out, ncols, vs, col_from, ld_y);
+ }
+diff --git a/src/kernels/cuda/mxfp4_cpasync.cuh b/src/kernels/cuda/mxfp4_cpasync.cuh
+index 2676090..4e08c58 100644
+--- a/src/kernels/cuda/mxfp4_cpasync.cuh
++++ b/src/kernels/cuda/mxfp4_cpasync.cuh
+@@ -14,6 +14,17 @@
+ namespace basalt::kernels {
+ namespace {
+ 
++__device__ __forceinline__ void mxfp4_cp_async_cg_evict_16(void* smem_ptr, const void* glob_ptr) {
++    const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    uint64_t policy;
++    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
++    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(smem_addr), "l"(glob_ptr), "l"(policy));
++#else
++    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(glob_ptr));
++#endif
++}
++
+ __device__ __forceinline__ void mxfp4_cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
+     const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
+     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(glob_ptr));
+diff --git a/src/kernels/cuda/mxfp4_down_sparse.cuh b/src/kernels/cuda/mxfp4_down_sparse.cuh
+index 2d199ff..f554e26 100644
+--- a/src/kernels/cuda/mxfp4_down_sparse.cuh
++++ b/src/kernels/cuda/mxfp4_down_sparse.cuh
+@@ -54,9 +54,23 @@ __device__ __forceinline__ void sp_cp_async_4(void* smem_ptr, const void* glob_p
+ 
+ template<int CH>
+ __device__ __forceinline__ uint32_t sp_load_col(const uint8_t* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    uint64_t policy;
++    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
++    uint32_t v;
++    if constexpr (CH == 1) {
++        asm("ld.global.nc.L2::cache_hint.u8 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(policy));
++    } else if constexpr (CH == 2) {
++        asm("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(policy));
++    } else {
++        asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(policy));
++    }
++    return v;
++#else
+     if constexpr (CH == 1) return (uint32_t) __ldg(p);
+     else if constexpr (CH == 2) return (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p));
+     else return __ldg(reinterpret_cast<const uint32_t*>(p));
++#endif
+ }
+ 
+ // A lane's 2 * CH rows in the order its codes decode (sp_decode): value b is row lo + 2 (b / 4) + (b % 4) / 2, plus 32
+diff --git a/src/kernels/cuda/mxfp4_expert_staged.cuh b/src/kernels/cuda/mxfp4_expert_staged.cuh
+index e22ec2f..358b650 100644
+--- a/src/kernels/cuda/mxfp4_expert_staged.cuh
++++ b/src/kernels/cuda/mxfp4_expert_staged.cuh
+@@ -245,7 +245,7 @@ native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr,
+         ran = true;
+         const uint8_t* weights = stage + warp * 1632 + pair * 408;
+ #pragma unroll
+-        for (int i = threadIdx.x; i < 816; i += 256) mxfp4_cp_async_ca_16(stage + i * 16, data + i * 16);
++        for (int i = threadIdx.x; i < 816; i += 256) mxfp4_cp_async_cg_evict_16(stage + i * 16, data + i * 16);
+         for (int e = start; e < end; e += kEnt) {
+             const int n = min(kEnt, end - e);
+             if (e != start) __syncthreads();
+diff --git a/src/kernels/cuda/native_mmvq_mx.cu b/src/kernels/cuda/native_mmvq_mx.cu
+index 052220b..e105f63 100644
+--- a/src/kernels/cuda/native_mmvq_mx.cu
++++ b/src/kernels/cuda/native_mmvq_mx.cu
+@@ -107,13 +107,16 @@ __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
+ // blocks keep plain __ldg to avoid L2 over-fetching across high concurrent row counts.
+ template <int WPB>
+ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
++    uint32_t v;
+     if constexpr (WPB >= 16) {
+-        uint32_t v;
+-        asm volatile("ld.global.nc.L2::256B.b32 %0, [%1];\n" : "=r"(v) : "l"(p));
+-        return v;
++        // Cache-streaming avoids 256B L2 overfetch on 132B MXFP8 superblocks (+6.9% on 18432x3072 on RTX 5090M).
++        asm volatile("ld.global.cs.b32 %0, [%1];\n" : "=r"(v) : "l"(p));
+     } else {
+-        return __ldg(reinterpret_cast<const uint32_t*>(p));
++        uint64_t policy;
++        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
++        asm volatile("ld.global.nc.L2::cache_hint.b32 %0, [%1], %2;\n" : "=r"(v) : "l"(p), "l"(policy));
+     }
++    return v;
+ }
+ #endif
+ 
+diff --git a/src/kernels/cuda/native_mmvq_mx_ext.cuh b/src/kernels/cuda/native_mmvq_mx_ext.cuh
+index 1317cf0..971a050 100644
+--- a/src/kernels/cuda/native_mmvq_mx_ext.cuh
++++ b/src/kernels/cuda/native_mmvq_mx_ext.cuh
+@@ -34,7 +34,7 @@ __global__ void pair_layout(const uint8_t* __restrict__ src, uint8_t* __restrict
+ 
+ __device__ __forceinline__ unsigned conditional_word(const unsigned* p, unsigned mask) {
+     unsigned value = 0;
+-    asm("{ .reg .pred active; setp.ne.b32 active,%1,0; @active ld.global.cg.b32 %0,[%2]; }"
++    asm("{ .reg .pred active; setp.ne.b32 active,%1,0; @active ld.global.cs.b32 %0,[%2]; }"
+         : "+r"(value) : "r"(mask), "l"(p));
+     return value;
+ }
+diff --git a/src/kernels/cuda/philox.cuh b/src/kernels/cuda/philox.cuh
+index 9acf18e..62cd13e 100644
+--- a/src/kernels/cuda/philox.cuh
++++ b/src/kernels/cuda/philox.cuh
+@@ -41,4 +41,16 @@ __device__ __forceinline__ float philox_uniform(uint64_t seed, uint64_t counter,
+     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+ }
+ 
++// Exact deterministic Gumbel(0, 1) noise for Stanford Zero Entropy Speculation (arXiv:2612.25280).
++// Shared bit-for-bit between target samplers and drafters (Mistral 5 mx_screen & Muse Glimmer DFlash-2).
++__device__ __forceinline__ double ze_gumbel(uint64_t seed, uint64_t pos, int32_t tok_id) {
++    uint64_t x = seed ^ (pos * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t) (uint32_t) tok_id * 0xbf58476d1ce4e5b9ULL);
++    x += 0x9e3779b97f4a7c15ULL;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    x = x ^ (x >> 31);
++    const double u = ((double) (x >> 11) + 0.5) * 0x1.0p-53;
++    return -::log(-::log(u));
++}
++
+ }  // namespace basalt::kernels
+diff --git a/src/kernels/cuda/sampler_compact.cuh b/src/kernels/cuda/sampler_compact.cuh
+index 60c15c7..7ab95ae 100644
+--- a/src/kernels/cuda/sampler_compact.cuh
++++ b/src/kernels/cuda/sampler_compact.cuh
+@@ -238,7 +238,7 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
+         // preserve it. Compute each term once, with one writer per location.
+         // The ordered sums and rounded quotients match sampled_tail_warp.
+         __shared__ double plain[64], scaled[64], prefix[64], total;
+-        __shared__ int keep, result;
++        __shared__ int ids[64], keep, result;
+         __shared__ float mx;
+         const float inv = 1.f / p.temperature;
+         const float value = i < p.top_k ? wide_value((unsigned) (item >> 32)) : 0.f;
+@@ -280,20 +280,39 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
+             }
+         }
+         __syncthreads();
+-        if (i < keep) scaled[i] = scaled[i] / prefix[keep - 1];
++        if (i < keep) {
++            scaled[i] = scaled[i] / prefix[keep - 1];
++            ids[i] = (int) item;
++        }
+         __syncthreads();
+         if (i == 0) {
+-            const double u = (double) philox_uniform(row_seed(p, t), row_counter(p, t));
+-            double v = 0.;
+             result = max(0, keep - 1);
++            if (p.ze_gumbel && keep > 0) {
++                const uint64_t rpos = p.ze_pos + (uint64_t) t;
++                const uint64_t rseed = row_seed(p, t);
++                double best_s = -INFINITY;
++                for (int j = 0; j < keep; ++j) {
++                    if (scaled[j] > 0.) {
++                        const double sc = ::log(scaled[j]) + ze_gumbel(rseed, rpos, ids[j]);
++                        if (sc > best_s) { best_s = sc; result = j; }
++                    }
++                }
++            } else {
++                const double u = (double) philox_uniform(row_seed(p, t), row_counter(p, t));
++                double v = 0.;
+ #pragma unroll 8
+-            for (int j = 0; j < keep; ++j) {
+-                v += scaled[j];
+-                if (u < v) { result = j; break; }
++                for (int j = 0; j < keep; ++j) {
++                    v += scaled[j];
++                    if (u < v) { result = j; break; }
++                }
++            }
++            if (t < p.n_drawn && keep > 0 && p.drafts != nullptr && p.q_ids != nullptr && p.q_p != nullptr && p.q_n > 0) {
++                out[t] = drawn_pick(ids, [&](int j) { return scaled[j]; }, keep, p, t, ids[result]);
++            } else {
++                out[t] = ids[result];
+             }
+         }
+         __syncthreads();
+-        if (i == result) out[t] = (int) item;
+     } else {
+         // n <= kWideChunks makes C=1. Retain the original double-precision
+         // tree, including all 32 warp totals, and test the same strict boundary.
+@@ -307,6 +326,37 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
+             pi = n - 1;
+         }
+         __syncthreads();
++        if (p.ze_gumbel) {
++            const uint64_t rpos = p.ze_pos + (uint64_t) t;
++            const uint64_t rseed = row_seed(p, t);
++            double my_sc = i < n ? (((double) (x * inv) - (double) smx) + ze_gumbel(rseed, rpos, (int) item)) : -INFINITY;
++            int my_i = i;
++            const int lane = i & 31, w = i >> 5;
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) {
++                const double osc = __shfl_xor_sync(kFullMask, my_sc, off);
++                const int oi = __shfl_xor_sync(kFullMask, my_i, off);
++                if (osc > my_sc || (osc == my_sc && oi < my_i)) { my_sc = osc; my_i = oi; }
++            }
++            __shared__ double wsc[32];
++            __shared__ int wid[32];
++            if (lane == 0) { wsc[w] = my_sc; wid[w] = my_i; }
++            __syncthreads();
++            if (w == 0) {
++                my_sc = wsc[lane];
++                my_i = wid[lane];
++#pragma unroll
++                for (int off = 16; off > 0; off >>= 1) {
++                    const double osc = __shfl_xor_sync(kFullMask, my_sc, off);
++                    const int oi = __shfl_xor_sync(kFullMask, my_i, off);
++                    if (osc > my_sc || (osc == my_sc && oi < my_i)) { my_sc = osc; my_i = oi; }
++                }
++                if (lane == 0) pi = my_i;
++            }
++            __syncthreads();
++            if (i == pi) out[t] = (int) item;
++            return;
++        }
+         const double term = i < n ? exp((double) (x * inv) - (double) smx) : 0.;
+         const int lane = i & 31, w = i >> 5;
+         double incl = term;
+@@ -328,8 +378,81 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
+             warp_incl[lane] = z;
+         }
+         __syncthreads();
++        const double total = warp_incl[31];
++        if (t < p.n_drawn && total > 0. && p.drafts != nullptr && p.q_ids != nullptr && p.q_p != nullptr && p.q_n > 0) {
++            // Exact speculative rejection sampling inside compact_draw (avoids 262K sampler_wide radix sort!).
++            __shared__ int s_qid[64];
++            __shared__ float s_qp[64];
++            __shared__ double s_pd;
++            __shared__ int s_acc, s_last;
++            const int qn = p.q_n < 64 ? p.q_n : 64;
++            const int d = p.drafts[t];
++            if (i < qn) {
++                s_qid[i] = p.q_ids[(size_t) t * p.q_n + i];
++                s_qp[i] = p.q_p[(size_t) t * p.q_n + i];
++            }
++            if (i == 0) { s_pd = 0.; s_acc = 0; s_last = -1; pi = n; }
++            __syncthreads();
++            const int id = (int) item;
++            const double pi_v = i < n ? (term / total) : 0.;
++            if (i < n && id == d) s_pd = pi_v;
++            double qi_v = 0.;
++            if (i < n) {
++                for (int j = 0; j < qn; ++j)
++                    if (s_qid[j] == id) { qi_v = (double) s_qp[j]; break; }
++            }
++            const double rv = fmax(pi_v - qi_v, 0.);
++            __syncthreads();
++            if (i == 0) {
++                double qd = 0.;
++                for (int j = 0; j < qn; ++j)
++                    if (s_qid[j] == d) { qd = (double) s_qp[j]; break; }
++                const float keep_u = philox_uniform(row_seed(p, t), row_counter(p, t), kPhiloxKeep);
++                if (qd > 0. && s_pd > 0. && (s_pd >= qd || (double) keep_u * qd < s_pd)) {
++                    out[t] = d;
++                    s_acc = 1;
++                }
++            }
++            __syncthreads();
++            if (s_acc) return;
++            double rincl = rv;
++#pragma unroll
++            for (int off = 1; off < 32; off <<= 1) {
++                const double o = __shfl_up_sync(kFullMask, rincl, off);
++                if (lane >= off) rincl = rincl + o;
++            }
++            const double rlane_excl = __shfl_up_sync(kFullMask, rincl, 1);
++            if (lane == 31) warp_incl[w] = rincl;
++            __syncthreads();
++            if (w == 0) {
++                double z = warp_incl[lane];
++#pragma unroll
++                for (int off = 1; off < 32; off <<= 1) {
++                    const double o = __shfl_up_sync(kFullMask, z, off);
++                    if (lane >= off) z = z + o;
++                }
++                warp_incl[lane] = z;
++            }
++            __syncthreads();
++            const double mass = warp_incl[31];
++            if (mass > 0.) {
++                const double rprefix = (w > 0 ? warp_incl[w - 1] : 0.) + (lane > 0 ? rlane_excl : 0.);
++                const double rthr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * mass;
++                const bool rhit = i < n && rv > 0. && rthr < rprefix + rv;
++                const unsigned rhits = __ballot_sync(kFullMask, rhit);
++                if (lane == 0 && rhits) atomicMin(&pi, w * 32 + __ffs(rhits) - 1);
++                const unsigned pos_m = __ballot_sync(kFullMask, i < n && rv > 0.);
++                if (lane == 0 && pos_m) atomicMax(&s_last, w * 32 + 31 - __clz(pos_m));
++                __syncthreads();
++                const int chosen = pi < n ? pi : (s_last >= 0 ? s_last : n - 1);
++                if (i == chosen) out[t] = (int) item;
++                return;
++            }
++            if (i == 0) pi = n - 1;
++            __syncthreads();
++        }
+         const double prefix = (w > 0 ? warp_incl[w - 1] : 0.) + (lane > 0 ? lane_excl : 0.);
+-        const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * warp_incl[31];
++        const double thr = (double) philox_uniform(row_seed(p, t), row_counter(p, t)) * total;
+         const bool hit = i < n && thr < prefix + term;
+         const unsigned hits = __ballot_sync(kFullMask, hit);
+         if (lane == 0 && hits) atomicMin(&pi, w * 32 + __ffs(hits) - 1);
+@@ -352,7 +475,7 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
+         bytes < (size_t) rows * sizeof(CompactRow) || p.greedy ||
+         !(p.temperature >= .25f && p.temperature <= 2.f) || p.think_temperature >= 0.f ||
+         p.penalty_last_n != 0 || p.row_offsets ||
+-        p.allow_mask || p.top_ids || p.n_top || p.n_drawn || p.drafts || p.q_ids || p.q_p ||
++        p.allow_mask || p.top_ids || p.n_top || (p.n_drawn > 0 && (!p.drafts || !p.q_ids || !p.q_p || p.q_n <= 0 || p.q_n > 64)) ||
+         p.xtc_prob > 0.f || p.tfs_z > 0.f || (p.typical_p > 0.f && p.typical_p < 1.f) ||
+         p.top_a > 0.f || p.dyna_low != p.dyna_high || p.smooth_factor > 0.f) return false;
+     const cudaStream_t s = (cudaStream_t) stream;
+diff --git a/src/kernels/cuda/sampler_sort.cuh b/src/kernels/cuda/sampler_sort.cuh
+index 04a12e6..ad2f30c 100644
+--- a/src/kernels/cuda/sampler_sort.cuh
++++ b/src/kernels/cuda/sampler_sort.cuh
+@@ -256,13 +256,24 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
+     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
+     __syncwarp();
+     if (lane == 0) {
+-        const float u = philox_uniform(p.seed, row_counter(p, t));
+         int pi = n_keep > 0 ? n_keep - 1 : 0;
+-        bool found = false;
+-        ordered_scan(ts.e2, n_keep, [&](int i, double cum) {
+-            if (!found && (double) u < cum) { pi = i; found = true; }
+-            return found;
+-        });
++        if (p.ze_gumbel && n_keep > 0) {
++            const uint64_t rpos = p.ze_pos + (p.row_offsets ? (uint64_t) p.row_offsets[t] : (uint64_t) t);
++            double best_s = -INFINITY;
++            for (int i = 0; i < n_keep; ++i) {
++                if (ts.e2[i] > 0.0) {
++                    const double sc = ::log(ts.e2[i]) + ze_gumbel(p.seed, rpos, ts.id[i]);
++                    if (sc > best_s) { best_s = sc; pi = i; }
++                }
++            }
++        } else {
++            const float u = philox_uniform(p.seed, row_counter(p, t));
++            bool found = false;
++            ordered_scan(ts.e2, n_keep, [&](int i, double cum) {
++                if (!found && (double) u < cum) { pi = i; found = true; }
++                return found;
++            });
++        }
+         out[t] = t < p.n_drawn && n_keep > 0 ? drawn_pick(ts.id, [&](int i) { return ts.e2[i]; }, n_keep, p, t, ts.id[pi])
+                                               : ts.id[pi];
+         if (qprob != nullptr && t < nq) {
+diff --git a/src/kernels/cuda/sampler_tail.cuh b/src/kernels/cuda/sampler_tail.cuh
+index 70dc40d..f3150fb 100644
+--- a/src/kernels/cuda/sampler_tail.cuh
++++ b/src/kernels/cuda/sampler_tail.cuh
+@@ -309,13 +309,24 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
+     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
+     __syncwarp();
+     if (lane == 0) {
+-        const float u = philox_uniform(p.seed, row_counter(p, t));
+-        double cum = 0.0;
+         int pi = n_keep > 0 ? n_keep - 1 : 0;
+         int pick = sel_ids[pi];
+-        for (int i = 0; i < n_keep; ++i) {
+-            cum += ex[i];
+-            if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
++        if (p.ze_gumbel && n_keep > 0) {
++            const uint64_t rpos = p.ze_pos + (p.row_offsets ? (uint64_t) p.row_offsets[t] : (uint64_t) t);
++            double best_s = -INFINITY;
++            for (int i = 0; i < n_keep; ++i) {
++                if (ex[i] > 0.0) {
++                    const double sc = ::log(ex[i]) + ze_gumbel(p.seed, rpos, sel_ids[i]);
++                    if (sc > best_s) { best_s = sc; pi = i; pick = sel_ids[i]; }
++                }
++            }
++        } else {
++            const float u = philox_uniform(p.seed, row_counter(p, t));
++            double cum = 0.0;
++            for (int i = 0; i < n_keep; ++i) {
++                cum += ex[i];
++                if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
++            }
+         }
+         if (t < p.n_drawn && n_keep > 0) {
+             pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick);
+diff --git a/src/kernels/cuda/sampler_wide.cuh b/src/kernels/cuda/sampler_wide.cuh
+index a62fb8e..32d3bfd 100644
+--- a/src/kernels/cuda/sampler_wide.cuh
++++ b/src/kernels/cuda/sampler_wide.cuh
+@@ -241,6 +241,57 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
+     }
+ }
+ 
++/// Exact Gumbel-Max selection across the wide kept prefix (0 .. n_keep - 1) for ZE coupling.
++__global__ void __launch_bounds__(1024)
++sampler_wide_ze_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab,
++                       const SamplerParams p, int t0, WideRow* __restrict__ st) {
++    const int t = (int) blockIdx.x, tid = (int) threadIdx.x, lane = tid & 31, w = tid >> 5;
++    WideRow& r = st[t];
++    const unsigned* kr = keys + (size_t) t * n_vocab;
++    const int* irow = ids + (size_t) t * n_vocab;
++    const float ninf = __int_as_float(0xff800000);
++    const float x0 = wide_value(kr[0]);
++    const int n = r.n_keep;
++    if (!(x0 > ninf) || n <= 0) {
++        if (tid == 0) r.pick = 0;
++        return;
++    }
++    const float inv_t = 1.0f / p.temperature;
++    const float smx = x0 * inv_t;
++    const uint64_t rpos = p.ze_pos + (p.row_offsets ? (uint64_t) p.row_offsets[t] : (uint64_t) (t0 + t));
++    const uint64_t rseed = row_seed(p, t);
++    double best_sc = -INFINITY;
++    int best_i = 0;
++    for (int i = tid; i < n; i += 1024) {
++        const float x = wide_value(kr[i]);
++        if (x > ninf) {
++            const double sc = ((double) (x * inv_t) - (double) smx) + ze_gumbel(rseed, rpos, irow[i]);
++            if (sc > best_sc || (sc == best_sc && i < best_i)) { best_sc = sc; best_i = i; }
++        }
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const double osc = __shfl_xor_sync(kFullMask, best_sc, off);
++        const int oi = __shfl_xor_sync(kFullMask, best_i, off);
++        if (osc > best_sc || (osc == best_sc && oi < best_i)) { best_sc = osc; best_i = oi; }
++    }
++    __shared__ double wsc[32];
++    __shared__ int wid[32];
++    if (lane == 0) { wsc[w] = best_sc; wid[w] = best_i; }
++    __syncthreads();
++    if (w == 0) {
++        best_sc = wsc[lane];
++        best_i = wid[lane];
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            const double osc = __shfl_xor_sync(kFullMask, best_sc, off);
++            const int oi = __shfl_xor_sync(kFullMask, best_i, off);
++            if (osc > best_sc || (osc == best_sc && oi < best_i)) { best_sc = osc; best_i = oi; }
++        }
++        if (lane == 0) r.pick = best_i;
++    }
++}
++
+ /// The picks and the query probabilities: one thread per row.
+ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab,
+                                         int n_rows, const double* __restrict__ e, const double* __restrict__ pre,
+@@ -504,6 +555,8 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
+         const int nq = n_query - t0 > 0 ? n_query - t0 : 0;
+         sampler_wide_search_kernel<<<grid, 32, 0, cs>>>(w.keys, w.ids, n_vocab, k, pr, 2, w.terms, w.pre,
+                                                         query != nullptr && nq > 0 ? query + t0 : nullptr, nq, w.rows);
++        if (pr.ze_gumbel && pr.n_drawn == 0)
++            sampler_wide_ze_kernel<<<(unsigned) R, 1024, 0, cs>>>(w.keys, w.ids, n_vocab, pr, t0, w.rows);
+         sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.pre, w.rows, pr, t0, out,
+                                                   qprob != nullptr ? n_query : 0, qprob);
+     }
+diff --git a/src/kernels/cuda/window_gemm_nvfp4.cu b/src/kernels/cuda/window_gemm_nvfp4.cu
+index 80e43b9..198143d 100644
+--- a/src/kernels/cuda/window_gemm_nvfp4.cu
++++ b/src/kernels/cuda/window_gemm_nvfp4.cu
+@@ -26,8 +26,8 @@ constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
+ const Kernel& nvfp4_wide(int nt) {
+     static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
+                         k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
+-                        k3 = make_kernel<F, RS_W, 1, CH, ST, 3, MW_W, 1, true>(),
+-                        // at 32 columns a warp a row tile, and blocks of 64 rows: twice the warps an SM
++                        // at 17..32 columns a warp a row tile, and blocks of 64 rows: twice the warps an SM
++                        k3 = make_kernel<F, 64, 1, CH, 2, 3, 1, 1, true>(),
+                         k4 = make_kernel<F, 64, 1, CH, 2, 4, 1, 1, true>(),
+                         k6 = make_kernel<F, RS_W, 1, CH, ST, 3, MW_W, 2, true>(),
+                         k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
+diff --git a/src/models/mistral5/decode_copies.hpp b/src/models/mistral5/decode_copies.hpp
+index 0a0a577..bbce994 100644
+--- a/src/models/mistral5/decode_copies.hpp
++++ b/src/models/mistral5/decode_copies.hpp
+@@ -123,7 +123,7 @@ public:
+ 
+     bool release(cudaStream_t stream, std::string& err) {
+         if (data_) {
+-            if (cudaStreamSynchronize(stream) != cudaSuccess || cudaStreamSynchronize(copy_) != cudaSuccess ||
++            if (cudaDeviceSynchronize() != cudaSuccess ||
+                 cudaFree(data_) != cudaSuccess) {
+                 err = "cannot release decode copies";
+                 return false;
+diff --git a/src/models/mistral5/experts.cpp b/src/models/mistral5/experts.cpp
+index 60b144f..1752090 100644
+--- a/src/models/mistral5/experts.cpp
++++ b/src/models/mistral5/experts.cpp
+@@ -62,6 +62,8 @@ struct TierExperts::Impl {
+     int32_t* d_log = nullptr;
+     int32_t* h_log = nullptr;
+     int log_rows = 0;
++    std::vector<uint32_t> seen_at;
++    uint32_t seen_pass = 0;
+     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
+     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
+     int layers_per_event = 1;
+@@ -315,13 +317,20 @@ struct TierExperts::Impl {
+         const bool ok = learn_layers_ordered(
+             learn_layers, layers_per_event, refill, wait_merge,
+             [&](int l) {
++                if (seen_at.size() < (size_t) n_expert) seen_at.assign((size_t) n_expert, 0u);
++                if (++seen_pass == 0) { std::fill(seen_at.begin(), seen_at.end(), 0u); seen_pass = 1; }
+                 ids = h_log + (size_t) l * stride;
+                 nu = 0;
+                 for (int i = 0; i < n; ++i) {
+                     const int32_t e = ids[i];
+                     if (e < 0) continue;
+                     bool seen = false;
+-                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[(size_t) j] == e;
++                    if (e < n_expert) {
++                        seen = seen_at[(size_t) e] == seen_pass;
++                        seen_at[(size_t) e] = seen_pass;
++                    } else {
++                        for (int j = 0; j < nu && !seen; ++j) seen = uniq[(size_t) j] == e;
++                    }
+                     if (!seen) uniq[(size_t) nu++] = e;
+                 }
+                 return nu > 0;
+@@ -431,7 +440,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
+         if (err.empty()) err = "mistral5: cannot write the expert tables";
+         return nullptr;
+     }
+-    if (automatic && m.slots() == 1 && m.mtp() && !tier.peer() && !tier.spill().experts &&
++    if (automatic && m.mtp() && !tier.peer() && !tier.spill().experts &&
+         !core::current_device_integrated() && n_layers == DecodePlan::kDraft + 1 &&
+         g.n_moe == DecodePlan::kDraft && g.n_expert == DecodePlan::kExperts) {
+         const uint64_t bytes = m.pack().experts.back().blob_bytes;
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index 8daed74..1ee6190 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -19,6 +19,7 @@
+ #include "basalt/kernels/elementwise.hpp"
+ #include "basalt/kernels/mx_screen.hpp"
+ #include "basalt/kernels/mx_vhead.hpp"
++#include "basalt/kernels/cpu/expert_layout.hpp"
+ #include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/prefill/mx8_dense.hpp"
+@@ -34,7 +35,9 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ #include <iterator>
++#include <sstream>
+ 
+ namespace basalt::models::mistral5 {
+ namespace {
+@@ -51,6 +54,19 @@ constexpr int kTypeMxfp8 = 46;
+ 
+ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+ 
++int env_int_or(const char* name, int fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::atoi(v);
++    return fallback;
++}
++int64_t env_i64_or(const char* name, int64_t fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::atoll(v);
++    return fallback;
++}
++float env_float_or(const char* name, float fallback) {
++    if (const char* v = std::getenv(name); v && *v) return std::strtof(v, nullptr);
++    return fallback;
++}
++
+ bool automatic_copies(const model::LoadRequest& req) {
+     return req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 && !req.resident_budget &&
+            !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0;
+@@ -60,7 +76,7 @@ bool automatic_copies(const model::LoadRequest& req) {
+ 
+ int verify_window_rows(const model::LoadRequest& req, int drafts) {
+     // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
+-    if (req.sessions <= 1 && drafts == kMaxDrafts &&
++    if ((req.sessions <= 1 || env_int_or("BASALT_M5_SOLO_VERIFY32", 0)) && drafts == kMaxDrafts &&
+         (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor ||
+          req.gpus.mode == program::GpuMode::Peer))
+         return kSoloRows;
+@@ -82,7 +98,10 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
+     z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+     // Admission and the pool still count the whole context. A single card's automatic copies can use
+     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
+-    if (context > kDefaultContext && z.slots == 1 && automatic_copies(req))
++    const int64_t env_kv_cap = env_i64_or("BASALT_M5_STARTUP_KV_CAP", 0);
++    if (env_kv_cap > 0 && context > env_kv_cap && automatic_copies(req))
++        z.lendable = vram_row * (uint64_t) (context - env_kv_cap);
++    else if (context > kDefaultContext && z.slots == 1 && automatic_copies(req))
+         z.lendable = vram_row * (uint64_t) (context - kDefaultContext);
+     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
+     const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
+@@ -121,7 +140,8 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
+     if (experts.empty() || !basalt::kernels::mx_vhead_supported(g.n_embd, g.n_vocab, 1)) return 0;
+     const uint64_t slot = sizing.slot, layers = experts.size();
+     const uint64_t bytes = basalt::kernels::mx_vproxy_bytes(g.n_embd, g.n_vocab) + basalt::kernels::mx_vhead_scratch_bytes();
+-    uint64_t room = sizing.need + (uint64_t) g.n_used * layers * slot;   // the fewest slots the tier opens with
++    if (env_int_or("BASALT_M5_NO_VHEAD", 0)) return 0;
++    uint64_t room = (sizing.need - sizing.lendable) + (uint64_t) g.n_used * layers * slot;   // the fewest slots the tier opens with
+     if (expert_cache > 0) {   // a given count, with what the tier keeps free beside homes (the larger of its reserves)
+         const uint64_t n = std::min<uint64_t>((uint64_t) expert_cache / layers, (uint64_t) g.n_expert);
+         const core::ExpertTier::Reserve res = tier_reserve(sizing);
+@@ -668,13 +688,23 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
+     s.pool_affinity = req.pool_affinity;
+     s.pool_affinity_given = req.pool_affinity_given;
+     s.expert_profile = req.expert_profile;
+-    s.admit_uses = kAdmitUses;
+-    s.claims_per_row = kClaimsPerRow;
+-    s.victim_half_life = kVictimHalfLife;
+-    s.admit_margin = kAdmitMargin;
++    s.admit_uses = env_int_or("BASALT_M5_ADMIT_USES", kAdmitUses);
++    s.claims_per_row = env_int_or("BASALT_M5_CLAIMS_PER_ROW", kClaimsPerRow);
++    s.victim_half_life = env_int_or("BASALT_M5_HALF_LIFE", kVictimHalfLife);
++    s.admit_margin = env_int_or("BASALT_M5_ADMIT_MARGIN", kAdmitMargin);
+     s.lead_copies = true;
+-    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
++    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1) {
+         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
++        if (const char* lw_env = std::getenv("BASALT_M5_LAYER_WEIGHTS"); lw_env && *lw_env) {
++            std::vector<float> custom;
++            std::stringstream ss(lw_env);
++            std::string tok;
++            while (std::getline(ss, tok, ',')) custom.push_back(std::strtof(tok.c_str(), nullptr));
++            if ((int) custom.size() >= layers) s.layer_weights.assign(custom.begin(), custom.begin() + layers);
++        }
++        const float mtp_w = env_float_or("BASALT_M5_MTP_WEIGHT", 0.f);
++        if (mtp_w > 0.f && layers == (int) std::size(kLayerSlotWeights)) s.layer_weights[layers - 1] = mtp_w;
++    }
+     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
+         s.profile_layers = g.n_moe + 1;
+         s.profile_layer_lo = 0;
+@@ -685,9 +715,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
+         s.host.bytes = [kv_host] { return kv_host; };
+         reads.planned_ram_bytes += kv_host;
+     }
+-    s.sparse_down = true;
+-    // The final layer is the drafter. Its weights keep the pack layout.
+-    if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
++    s.sparse_down = !env_int_or("BASALT_M5_NO_SPARSE_DOWN", 0);
++    const bool sectors_default = basalt::kernels::cpu::cpu_avx512_ok();
++    const bool sectors_ok = env_int_or("BASALT_M5_SECTORS", sectors_default ? 1 : 0) != 0 && !env_int_or("BASALT_M5_NO_SECTORS", 0);
++    if (sectors_ok && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
+         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
+         s.mxfp4_sector_layers = g.n_moe;
+     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
+@@ -707,7 +738,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
+ }
+ 
+ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
+-    if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
++    if (env_int_or("BASALT_M5_NO_PAIRED_DOWNS", 0)) return true;
+     namespace mx = basalt::prefill::mxfp8;
+     auto fits = [](const Mx8& m) {
+         if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
+diff --git a/src/models/mistral5/prompt.cpp b/src/models/mistral5/prompt.cpp
+index 1d1a179..21bcd0f 100644
+--- a/src/models/mistral5/prompt.cpp
++++ b/src/models/mistral5/prompt.cpp
+@@ -22,6 +22,7 @@
+ #include <cublas_v2.h>
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ namespace basalt::models::mistral5 {
+ namespace bk = basalt::kernels;
+@@ -303,7 +304,13 @@ void PromptPath::free_all() {
+     first_pending_ = false;
+ }
+ 
+-int PromptPath::pass_limit() const { return kPassChunks; }
++int PromptPath::pass_limit() const {
++    static const int env_pass = [] {
++        const char* v = std::getenv("BASALT_M5_PROMPT_PASS");
++        return v && *v ? std::min((int) kMaxPass, std::max(1, std::atoi(v))) : 0;
++    }();
++    return env_pass > 0 ? env_pass : kPassChunks;
++}
+ 
+ void PromptPath::use(int s) {
+     const bool tail = s >= pass_cap();   // the short last chunk's
+diff --git a/src/models/mistral5/session_decode.cpp b/src/models/mistral5/session_decode.cpp
+index bce2c72..a1c7de1 100644
+--- a/src/models/mistral5/session_decode.cpp
++++ b/src/models/mistral5/session_decode.cpp
+@@ -18,7 +18,7 @@ namespace basalt::models::mistral5 {
+ namespace bk = basalt::kernels;
+ 
+ void Session::end_prompt() {
+-    if (!m_.tp2() && m_.slots() == 1) m_.experts()->new_request();
++    if (!m_.tp2()) m_.experts()->new_request();
+ }
+ 
+ model::Result Session::decode_window(const model::DecodeRequest& r) {
+diff --git a/src/models/mistral5/session_forward.cpp b/src/models/mistral5/session_forward.cpp
+index d211c4a..b9e933c 100644
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -17,7 +17,11 @@
+ #include "models/mistral5/prompt.hpp"
+ #include "models/mistral5/residency.hpp"
+ 
++#include <algorithm>
+ #include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <random>
+ #include <utility>
+ 
+ namespace basalt::models::mistral5 {
+@@ -141,8 +145,16 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
+                                               (size_t) w.score_cap * sizeof(float), stream_))
+         return;
+     if (m.paired) {
+-        if (rows > 32) throw std::runtime_error("mistral5 decode: paired MXFP8 weight exceeds 32 rows");
+-        bk::native_mxfp8_paired_mmvq(m.w, w.xq, y, (int) m.K, rows, stream_);
++        if (rows <= 32) {
++            bk::native_mxfp8_paired_mmvq(m.w, w.xq, y, (int) m.K, rows, stream_);
++        } else {
++            const size_t xq_row = (size_t) (m.K / 32) * 36u;
++            for (int r0 = 0; r0 < rows; r0 += 32) {
++                const int nr = std::min(32, rows - r0);
++                bk::native_mxfp8_paired_mmvq(m.w, (const uint8_t*) w.xq + (size_t) r0 * xq_row,
++                                             y + (size_t) r0 * m.rows, (int) m.K, nr, stream_);
++            }
++        }
+         return;
+     }
+     if (rows > kRows && w.xp) {   // a batch window of more than one tile of columns: one pass over the activations, then the product reads them packed
+@@ -279,7 +291,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
+             screen = (kb == (1 << 20) || (kb == (1 << 19) && w.pass >= 128)) &&
+                      prompt_end <= pos_end && prompt_end - nrows >= kb / 2 &&
+                      nrows >= 2048 && nrows % 32 == 0 && w.pass >= 32 && H == 4 && g_.idx_dim == kIdxDim &&
+-                     g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer() && spare > 0 &&
++                     g_.top_k == 2048 && !m_.experts()->peer() && spare > 0 &&
+                      (size_t) spare * sizeof(float) >= idx_panel_key_bytes((int) prompt_end) + idx_panel_query_bytes(nrows);
+             if (screen) {
+                 att = w.proj + w.R * ld;
+@@ -495,7 +507,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
+     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
+     if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
+         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
+-        if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
++        if (ring && rows <= 4 && &w == &w_ && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
+             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
+             bk::router_logits_3072(x, mw.router.w, rows, w.rlog, stream_);
+         else
+@@ -753,6 +765,31 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
+     sp.q_ids = nullptr;
+     sp.q_p = nullptr;
+     sp.q_n = 0;
++    // Stochastic drafting mode: "auto" (default: maximal-coupling #3852 drawn w/ fast compact_draw at T >= 0.75,
++    // ZE Gumbel-Max at T < 0.75 or seeded/grammar), "ze", "drawn", or "off".
++    static const int stoch_mode = [] {
++        const char* v = std::getenv("BASALT_M5_STOCH");
++        if (!v || !*v || std::strcmp(v, "auto") == 0) return 3;
++        if (std::strcmp(v, "ze") == 0) return 2;
++        if (std::strcmp(v, "drawn") == 0) return 1;
++        return 0;
++    }();
++    const bool want_drawn = (stoch_mode == 1 || (stoch_mode == 3 && sp.temperature >= 0.75f)) &&
++                            !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts;
++    const bool want_ze = (stoch_mode == 2 || (stoch_mode == 3 && !want_drawn)) &&
++                         m_.mtp() && !sp.greedy && sp.temperature > 0.0f;
++    if (want_ze) {
++        if (sp.seed == 0) {
++            if (ze_salt_ == 0 || r.pos <= 1) {
++                std::random_device rd;
++                ze_salt_ = ((uint64_t) rd() << 32) ^ (uint64_t) rd() ^ 0x9e3779b97f4a7c15ULL;
++                if (ze_salt_ == 0) ze_salt_ = 1;
++            }
++            sp.seed = ze_salt_;
++        }
++        sp.ze_gumbel = 1;
++        sp.ze_pos = (uint64_t) (r.pos + 1 + t0);
++    }
+     sampling_ = sp;
+     has_sampling_ = true;
+     bk::SamplerParams call_sp = sampling_;
+@@ -763,8 +800,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
+         ds_.drawn_active = false;
+         ds_.drawn_n = 0;
+     }
+-    if (r.drawn_drafts && t0 == 0 && rows > 1 && !call_sp.greedy && call_sp.temperature > 0.0f && call_sp.draw_drafts &&
+-        have_drawn) {
++    if (want_drawn && r.drawn_drafts && t0 == 0 && rows > 1 && have_drawn) {
+         const int lim = std::min(rows - 1, avail_drawn);
+         while (drawn_n < lim && ds_.drawn_ids[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
+     }
+@@ -776,7 +812,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
+         call_sp.n_drawn = drawn_n;
+     }
+     if (compact) {
+-        *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
++        *compact = !history_len_ &&
+                    bk::try_sample_compact(logits_, rows, g_.n_vocab, call_sp, pick_, w_.xa,
+                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
+     }
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index e790024..de54453 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -215,7 +215,7 @@ public:
+     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+     int max_verify_window() const override { return w_.R; }
+     int max_lookup_window() const override {
+-        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
++        return w_.R == kSoloRows && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+     }
+     int window_limit(int64_t pos) const override {
+         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
+@@ -528,6 +528,7 @@ private:
+     int history_len_ = 0;
+     kernels::SamplerParams sampling_;
+     bool has_sampling_ = false;
++    uint64_t ze_salt_ = 0;
+     int head_rows_ = 0;
+     int64_t lookups_ = 0;
+     PromptPath* prompt_ = nullptr;
+diff --git a/src/models/mistral5/session_mtp.cpp b/src/models/mistral5/session_mtp.cpp
+index 2e44813..575a1e1 100644
+--- a/src/models/mistral5/session_mtp.cpp
++++ b/src/models/mistral5/session_mtp.cpp
+@@ -15,6 +15,8 @@
+ #include "models/mistral5/residency.hpp"
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <cmath>
+ #include <utility>
+ #include <stdexcept>
+@@ -329,7 +331,32 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
+     ds_.io_h[kMaxDrafts] = anchor;
+     *ds_.draw_meta_h = bk::MxScreenDraw{};
+-    if (has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
++    static const int stoch_mode = [] {
++        const char* v = std::getenv("BASALT_M5_STOCH");
++        if (!v || !*v || std::strcmp(v, "auto") == 0) return 3;
++        if (std::strcmp(v, "ze") == 0) return 2;
++        if (std::strcmp(v, "drawn") == 0) return 1;
++        return 0;
++    }();
++    const bool use_ze = (stoch_mode == 2 || stoch_mode == 3) &&
++                        has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.ze_gumbel;
++    const bool use_drawn = !use_ze && (stoch_mode == 1 || (stoch_mode == 3 && sampling_.temperature >= 0.75f)) &&
++                           has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
++    if (use_ze) {
++        static const float ze_alpha = [] {
++            const char* v = std::getenv("BASALT_M5_ZE_ALPHA");
++            return v && *v ? std::strtof(v, nullptr) : 0.8f;
++        }();
++        ds_.draw_meta_h->top_k = sampling_.top_k;
++        ds_.draw_meta_h->min_keep = sampling_.min_keep;
++        ds_.draw_meta_h->temperature = sampling_.temperature;
++        ds_.draw_meta_h->top_p = sampling_.top_p;
++        ds_.draw_meta_h->min_p = sampling_.min_p;
++        ds_.draw_meta_h->pos = pos;
++        ds_.draw_meta_h->seed = sampling_.seed;
++        ds_.draw_meta_h->ze_gumbel = 1;
++        ds_.draw_meta_h->ze_alpha = ze_alpha;
++    } else if (use_drawn) {
+         ds_.draw_meta_h->top_k = sampling_.top_k;
+         ds_.draw_meta_h->min_keep = sampling_.min_keep;
+         ds_.draw_meta_h->temperature = sampling_.temperature;
+@@ -378,7 +405,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
+     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+     ds_.pending = n;
+-    ds_.drawn_active = ds_.draw_meta_h->temperature > 0.0f;
++    ds_.drawn_active = ds_.draw_meta_h->temperature > 0.0f && !ds_.draw_meta_h->ze_gumbel;
+     ds_.drawn_pos = pos;
+     ds_.drawn_anchor = anchor;
+     return {};
+diff --git a/src/models/museglimmer/batch_draft.cpp b/src/models/museglimmer/batch_draft.cpp
+index d94d3d8..984059a 100644
+--- a/src/models/museglimmer/batch_draft.cpp
++++ b/src/models/museglimmer/batch_draft.cpp
+@@ -7,6 +7,8 @@
+ #include "models/museglimmer/drafter.hpp"
+ #include "models/museglimmer/session_internal.hpp"
+ 
++#include <cstdlib>
++
+ namespace basalt::models::museglimmer {
+ 
+ model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
+@@ -130,18 +132,48 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors,
+             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
+             bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
+                              d.lp_scratch, s, m_.head().rows);
++            const Session& xs = *ss[b.slot];
+             if (tree) {
+-                // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
++                static const float ze_beta = [] {
++                    const char* v = std::getenv("BASALT_GLIMMER_ZE_BETA");
++                    return v && *v ? std::strtof(v, nullptr) : 0.65f;
++                }();
++                static const int tree_nodes_env = [] {
++                    const char* v = std::getenv("BASALT_GLIMMER_TREE_NODES");
++                    return v && *v ? std::clamp(std::atoi(v), 2, kTreeNodes) : 0;
++                }();
++                bk::ZeTreeParams ze{};
++                if (xs.sampling_.ze_gumbel && !xs.sampling_.greedy && xs.sampling_.temperature > 0.f) {
++                    ze.seed = xs.sampling_.seed;
++                    ze.pos = (uint64_t) pos[b.slot];
++                    ze.temperature = xs.sampling_.temperature;
++                    ze.beta = ze_beta;
++                    ze.top_p = xs.sampling_.top_p;
++                    ze.min_p = xs.sampling_.min_p;
++                    ze.top_k = xs.sampling_.top_k;
++                }
++                const int nn = tree_nodes_env > 0 ? tree_nodes_env : std::min(B, kTreeNodes);
+                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
+-                                   std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
++                                   nn, ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs, ze);
+                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
++                ds.pending = nn - 1;
+             } else {
++                bk::CandidateDraw cd{};
++                if (xs.sampling_.ze_gumbel && !xs.sampling_.greedy && xs.sampling_.temperature > 0.f) {
++                    cd.temperature = xs.sampling_.temperature;
++                    cd.seed = xs.sampling_.seed;
++                    cd.pos0 = pos[b.slot];
++                    cd.ze_gumbel = 1;
++                    cd.top_k = xs.sampling_.top_k;
++                    cd.top_p = xs.sampling_.top_p;
++                    cd.min_p = xs.sampling_.min_p;
++                }
+                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
+-                                   ds.anchor, depth, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
++                                   ds.anchor, depth, ds.ids, ds.conf, cd, s, nullptr, nullptr, d.pairs);
+                 cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
+                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
++                ds.pending = b.drafts;
+             }
+-            ds.pending = b.drafts;
+             ds.tree_ready = tree;
+         }
+     }
+diff --git a/src/models/museglimmer/model.hpp b/src/models/museglimmer/model.hpp
+index 8765a90..cacd730 100644
+--- a/src/models/museglimmer/model.hpp
++++ b/src/models/museglimmer/model.hpp
+@@ -19,6 +19,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -37,7 +38,8 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
+     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
+         return kRows;
+     const bool nvfp4 = !pack.has_stq && !pack.mx8;   // an STQ or 8-bit pack keeps the block width
+-    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 ? kLookupRows : kRows;
++    static const bool no_l64 = [] { const char* v = std::getenv("BASALT_GLIMMER_NO_LOOKUP64"); return v && *v && std::atoi(v) != 0; }();
++    return (req.sessions <= 1 || !no_l64) && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 ? kLookupRows : kRows;
+ }
+ 
+ /// The next neural block already needs its pages. Before reserving them, take the widest proposal within
+diff --git a/src/models/museglimmer/session.cpp b/src/models/museglimmer/session.cpp
+index ac958c8..f28bc34 100644
+--- a/src/models/museglimmer/session.cpp
++++ b/src/models/museglimmer/session.cpp
+@@ -48,7 +48,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bo
+         s.gu = f(2 * R * g.n_ff);
+         s.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));
+     }
+-    s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
++    s.tree = (int32_t*) a((size_t) kTreeNodes * (kTreeSlots + 1) * 4);
+     if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, blog ? R : kRows, a);   // (the drafter runs on the main card)
+     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
+     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
+@@ -86,8 +86,8 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int
+     if (!ds || d.layers == 0) return;
+     ds->cells = draft_ring_cells(d);
+     ds->anchor = (int32_t*) a(4);
+-    ds->ids = (int32_t*) a(kRows * 4);
+-    ds->conf = (float*) a(kRows * 4);
++    ds->ids = (int32_t*) a(kTreeNodes * 4);
++    ds->conf = (float*) a(kTreeNodes * 4);
+     ds->tree = (bk::DraftTree*) a(sizeof(bk::DraftTree));
+     ds->tree_scale = (float*) a(2 * kTreeNodes * 4);
+ }
+@@ -294,7 +294,7 @@ bool Session::init(std::string& err) {
+     }
+     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
+         pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
+-        for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
++        for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kTreeNodes * 4}, {(void**) &ds_->conf_h, kTreeNodes * 4},
+                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
+                             {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
+             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
+@@ -311,7 +311,7 @@ bool Session::init(std::string& err) {
+     else if (ok) pinned_.push_back(pick_h_);
+     if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 3 * kBatchRows * 4) != cudaSuccess) ok = false;
+     else if (ok) pinned_.push_back(io_h_);
+-    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
++    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
+     else if (ok && ds_) pinned_.push_back(tree_h_);
+     for (cudaEvent_t& e : stage_ev_)
+         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+diff --git a/src/models/museglimmer/session_decode.cpp b/src/models/museglimmer/session_decode.cpp
+index a0fc59d..ed591d6 100644
+--- a/src/models/museglimmer/session_decode.cpp
++++ b/src/models/museglimmer/session_decode.cpp
+@@ -2,6 +2,9 @@
+ // calls on a window's rows.
+ #include "models/museglimmer/session_internal.hpp"
+ 
++#include <cstdlib>
++#include <random>
++
+ namespace basalt::models::museglimmer {
+ 
+ model::Result Session::decode_window(const model::DecodeRequest& r) {
+@@ -66,7 +69,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
+     const int64_t V = g_.n_vocab;
+     int32_t pos[kTreeNodes];
+     int32_t* tab = tree_h_;
+-    int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
++    int32_t* depth = tree_h_ + (size_t) kTreeNodes * kTreeSlots;
+     for (int t = 0; t < N; ++t) {
+         depth[t] = dep[t];
+         pos[t] = (int32_t) (r.pos + dep[t]);
+@@ -80,7 +83,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
+         return true;
+     }
+     head_rows_ = N;
+-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
++    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kTreeNodes * kTreeSlots);
+     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
+         res = {model::Status::Error, "museglimmer: the pick failed"};
+         return true;
+@@ -211,9 +214,29 @@ bool Session::batch_draw_together(const model::BatchView& v) {
+             sp->drafts != nullptr || sp->row_offsets != nullptr || sp->row_seeds != nullptr ||
+             sp->row_counters != nullptr)
+             return false;
++        static const bool ze_on = [] {
++            const char* v = std::getenv("BASALT_GLIMMER_ZE");
++            return !v || !*v || std::atoi(v) != 0;
++        }();
++        auto& slot = *static_cast<Session*>(v.ss[i]);
++        uint64_t use_seed = sp->seed;
++        const bool use_ze = ze_on && slot.ds_ != nullptr;
++        if (use_ze && use_seed == 0) {
++            if (slot.ze_salt_ == 0 || r.pos <= 1) {
++                std::random_device rd;
++                slot.ze_salt_ = ((uint64_t) rd() << 32) ^ (uint64_t) rd() ^ 0x9e3779b97f4a7c15ULL;
++                if (slot.ze_salt_ == 0) slot.ze_salt_ = 1;
++            }
++            use_seed = slot.ze_salt_;
++        }
+         for (int j = 0; j < sg.rows; ++j) {
+             bk::SamplerParams rp = *sp;
+             rp.counter = sp->counter + (uint64_t) j;
++            if (use_ze) {
++                rp.seed = use_seed;
++                rp.ze_gumbel = 1;
++                rp.ze_pos = (uint64_t) (r.pos + j);
++            }
+             sh_->batch_row_p[sg.row0 + j] = rp;
+         }
+     }
+@@ -238,7 +261,8 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
+     for (int i = 0; i < v.n; ++i) {
+         auto& slot = *static_cast<Session*>(v.ss[i]);
+         slot.history_len_ = 0;
+-        slot.sampling_ = v.reqs[i].sampling ? *v.reqs[i].sampling : greedy;
++        slot.sampling_ = sh_->batch_draw_sampled ? sh_->batch_row_p[v.w.segs[(size_t) i].row0]
++                                                 : (v.reqs[i].sampling ? *v.reqs[i].sampling : greedy);
+         slot.sampling_.logit_bias = nullptr;
+         picks[i] = pick_h_ + v.w.segs[(size_t) i].row0;
+     }
+diff --git a/src/models/museglimmer/session_forward.cpp b/src/models/museglimmer/session_forward.cpp
+index 5b33cc9..4d4d417 100644
+--- a/src/models/museglimmer/session_forward.cpp
++++ b/src/models/museglimmer/session_forward.cpp
+@@ -6,6 +6,9 @@
+ #include "basalt/kernels/dense_ops.hpp"
+ #include "basalt/kernels/elementwise.hpp"
+ 
++#include <cstdlib>
++#include <random>
++
+ namespace basalt::models::museglimmer {
+ 
+ void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
+@@ -35,7 +38,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
+                       bool tree, int64_t remaining) {
+     stage(tokens, rows, pos0, positions);
+     if (tree)
+-        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
++        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+     int64_t min_pos = pos0;
+     if (positions)
+         for (int i = 0; i < rows; ++i) min_pos = std::min<int64_t>(min_pos, positions[i]);
+@@ -415,6 +418,22 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
+         }
+         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+     }
++    static const bool ze_on = [] {
++        const char* v = std::getenv("BASALT_GLIMMER_ZE");
++        return !v || !*v || std::atoi(v) != 0;
++    }();
++    if (ze_on && ds_ && !sp.greedy && sp.temperature > 0.f && sp.n_drawn == 0) {
++        if (sp.seed == 0) {
++            if (ze_salt_ == 0 || r.pos <= 1) {
++                std::random_device rd;
++                ze_salt_ = ((uint64_t) rd() << 32) ^ (uint64_t) rd() ^ 0x9e3779b97f4a7c15ULL;
++                if (ze_salt_ == 0) ze_salt_ = 1;
++            }
++            sp.seed = ze_salt_;
++        }
++        sp.ze_gumbel = 1;
++        sp.ze_pos = (uint64_t) (r.pos + t0);
++    }
+     sampling_ = sp;
+     sp.row_offsets = offsets;
+     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+diff --git a/src/models/museglimmer/session_internal.hpp b/src/models/museglimmer/session_internal.hpp
+index b57c0a2..001bd72 100644
+--- a/src/models/museglimmer/session_internal.hpp
++++ b/src/models/museglimmer/session_internal.hpp
+@@ -8,6 +8,7 @@
+ // (docs/architecture/batching.md) is the same forward over several sessions' rows, each segment's attention reading and
+ // writing its own session's caches.
+ #pragma once
++#include <cstdlib>
+ 
+ #include "basalt/adapter/apply.hpp"
+ #include "basalt/core/conversation_cache.hpp"
+@@ -195,8 +196,13 @@ public:
+     model::Result set_history(const int32_t* tokens, int64_t n) override;
+     int max_verify_window() const override { return kRows; }
+     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
+-    int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+-    int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
++    int max_window() const override {
++        if (!m_.has_drafter()) return 1;
++        static const int tn = [] { const char* v = std::getenv("BASALT_GLIMMER_TREE_NODES"); return v && *v ? std::clamp(std::atoi(v), kRows, kTreeNodes) : kRows; }();
++        const int cap = (m_.verify_rows() >= tn && !m_.cut().split()) ? tn : kRows;
++        return m_.flags().spec == kRows ? cap : std::clamp(m_.flags().spec, 1, cap);
++    }
++    int max_lookup_window() const override { return max_window() >= kRows ? m_.verify_rows() : max_window(); }
+     // A short series can displace a longer exact copy or a full block of neural drafts.
+     bool full_series_only() const override { return m_.cut().split(); }
+     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
+@@ -357,6 +363,7 @@ private:
+     int adapter_ = adapter::Bank::kBase;     // the conversation's (set_adapter)
+     bool adapted_ = false;                   // the rows staged last have adapters
+     bk::SamplerParams sampling_;
++    uint64_t ze_salt_ = 0;
+     int head_rows_ = 0;
+     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+ };
+diff --git a/tests/kernels/cpu/mxfp4_cpu_rows_test.cpp b/tests/kernels/cpu/mxfp4_cpu_rows_test.cpp
+index 10a1245..a19ede6 100644
+--- a/tests/kernels/cpu/mxfp4_cpu_rows_test.cpp
++++ b/tests/kernels/cpu/mxfp4_cpu_rows_test.cpp
+@@ -307,7 +307,7 @@ int check_sector_pool(const std::vector<uint8_t>& weights) {
+ 
+ int check_sectors(bool bench) {
+     if constexpr (basalt::platform::kX86) {
+-        if (!cpu::cpu_avx512_ok()) return 0;
++        if (!(cpu::cpu_avx512_ok() || cpu::cpu_avx2_ok())) return 0;
+         using namespace cpu::sectors;
+         constexpr int n = 4096, rows = 768;
+         struct alignas(64) Plane { uint8_t data[kPlane]; };
+@@ -334,6 +334,16 @@ int check_sectors(bool bench) {
+             apply(packed->data, plan, out.data(), 0, 73);
+             if (out[73] != -12345.f) return 1;
+             apply(packed->data, plan, out.data(), 73, rows);
++            if (cpu::cpu_avx2_ok()) {
++                std::vector<float> out_base(rows);
++                apply_avx2(packed->data, plan, out_base.data(), 0, rows);
++                if (std::memcmp(out.data(), out_base.data(), rows * sizeof(float))) return 1;
++                if (cpu::cpu_avxvnni_ok()) {
++                    std::vector<float> out_vnni(rows);
++                    apply_avx2_vnni(packed->data, plan, out_vnni.data(), 0, rows);
++                    if (std::memcmp(out.data(), out_vnni.data(), rows * sizeof(float))) return 1;
++                }
++            }
+             for (int r = 0; r < rows; ++r) {
+                 const auto* row = weights.data() + r * kStride;
+                 float expected = 0;
+@@ -358,7 +368,7 @@ int check_sectors(bool bench) {
+                             prepare(input.data(), plan);
+                             apply(packed->data, plan, y, 0, rows);
+                         } else {
+-                            cpu::mxfp4_512_down_rows(weights.data(), kStride, n, &a, 1, &y, 0, rows);
++                            if (cpu::cpu_avx512_ok()) cpu::mxfp4_512_down_rows(weights.data(), kStride, n, &a, 1, &y, 0, rows); else cpu::mxfp4_256_down_rows(weights.data(), kStride, n, &a, 1, &y, 0, rows);
+                         }
+                     }
+                     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / reps;
